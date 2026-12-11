@@ -4,7 +4,7 @@ version = "0.2.9"
 edition = "2024"
 
 [dependencies]
-cu-atspi = { git = "https://github.com/patrickjaja/cu-atspi", rev = "f5da3a93553fc4c9907a5232223bf1fe1150d3bc", features = ["clap"] }
+cu-atspi = { git = "https://github.com/patrickjaja/cu-atspi", rev = "581e769b2df1ca34c5839f6616ed0e2710f9702b", features = ["clap"] }
 # Shared runner for the `abort-watch` subcommand, pinned by rev like cu-atspi.
 cu-abort-watch = { git = "https://github.com/patrickjaja/cu-abort-watch", rev = "c8be7212b6e40e582aebc6023d69d20bbedf79dc" }
 # Shared layer-shell renderer for the `overlay` subcommand (edge indicator and drawn cursor).
