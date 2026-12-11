@@ -807,7 +807,7 @@ dependencies = [
 [[package]]
 name = "cu-atspi"
 version = "0.1.0"
-source = "git+https://github.com/patrickjaja/cu-atspi?rev=0e0ff055f3095865e00c20b168a721bbe28339fa#0e0ff055f3095865e00c20b168a721bbe28339fa"
+source = "git+https://github.com/patrickjaja/cu-atspi?rev=f5da3a93553fc4c9907a5232223bf1fe1150d3bc#f5da3a93553fc4c9907a5232223bf1fe1150d3bc"
 dependencies = [
  "atspi-common",
  "clap",
