@@ -821,7 +821,7 @@ dependencies = [
 [[package]]
 name = "cu-overlay"
 version = "0.1.0"
-source = "git+https://github.com/patrickjaja/cu-overlay?rev=e1f1a9127888fefc2a930d6fc64330e474d8af89#e1f1a9127888fefc2a930d6fc64330e474d8af89"
+source = "git+https://github.com/patrickjaja/cu-overlay?rev=dce9e85efec3f832e9bfb4c2e23bb213381b3c10#dce9e85efec3f832e9bfb4c2e23bb213381b3c10"
 dependencies = [
  "ab_glyph",
  "libc",

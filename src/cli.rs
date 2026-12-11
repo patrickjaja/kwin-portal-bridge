@@ -26,8 +26,8 @@ pub enum Command {
     /// Watch for the user's Escape (kglobalaccel global shortcut) while Computer Use runs;
     /// JSON lines on stdout, `suspend` / `resume` on stdin (optional part of the CLI contract).
     AbortWatch,
-    /// Draw Claude's Computer Use glow and drawn cursor (cu-overlay protocol 1): commands
-    /// as JSON lines on stdin, events on stdout (optional part of the CLI contract).
+    /// Draw Claude's Computer Use edge indicator and drawn cursor (cu-overlay protocol
+    /// 1): commands as JSON lines on stdin, events on stdout (optional part of the CLI contract).
     ///
     /// A click-through wlr-layer-shell surface (namespace `claude-cu-overlay`) kept out of
     /// screen captures through KWin's excludeFromCapture. stdout carries protocol lines

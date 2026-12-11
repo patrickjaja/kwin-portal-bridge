@@ -1,4 +1,4 @@
-//! `overlay`: Claude's Computer Use glow and drawn cursor through the shared
+//! `overlay`: Claude's Computer Use edge indicator and drawn cursor through the shared
 //! cu-overlay crate (protocol 1, JSON lines on stdin / stdout), plus this
 //! bridge's KDE part: the overlay's own surfaces never reach a screen capture.
 //!

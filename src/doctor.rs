@@ -124,7 +124,7 @@ impl OverlayGlobals {
 
 /// `capabilities`, the same keys and meaning as wlroots-bridge's: `overlay`
 /// = zwlr_layer_shell_v1 advertised; `overlay_alpha_modifier` = also
-/// wp_alpha_modifier_v1 (fades, pulse, capture hide); `overlay_fractional_scale`
+/// wp_alpha_modifier_v1 (fades, capture hide); `overlay_fractional_scale`
 /// = also wp_fractional_scale_manager_v1 and wp_viewporter. All false when
 /// the compositor did not answer. `session_overlay_opt_out`: this build
 /// honors KWIN_PORTAL_BRIDGE_SESSION_OVERLAY=0.

@@ -86,8 +86,8 @@ Things to keep in mind before pointing it at anything important:
 - **Teach overlays.** An `iced` + `layer-shell` overlay for manual
   teaching bubbles, plus a session-edge overlay that indicates an
   active computer-use session without obscuring content.
-- **Computer Use glow and drawn cursor** (`overlay`, cu-overlay protocol
-  1), kept out of every capture through KWin's `excludeFromCapture`.
+- **Computer Use edge indicator and drawn cursor** (`overlay`, cu-overlay
+  protocol 1), kept out of every capture through KWin's `excludeFromCapture`.
 - **Standalone MCP server** mode for wiring the bridge directly into
   any MCP-capable client (see caveats above).
 
@@ -266,12 +266,14 @@ sets `KPB_REQUIRE_DBUS_TESTS=1`). `scripts/kglobalaccel-smoke/run.sh` runs the
 same flow against the real kglobalaccel daemon library on a private bus and
 checks the real `kglobalshortcutsrc` (see the script header).
 
-## `overlay`: glow and drawn cursor (optional contract addition)
+## `overlay`: edge indicator and drawn cursor (optional contract addition)
 
-`kwin-portal-bridge overlay` draws Claude's Computer Use glow and drawn cursor
-on a click-through wlr-layer-shell surface on the overlay layer (namespace
+`kwin-portal-bridge overlay` draws Claude's Computer Use edge indicator and drawn
+cursor on a click-through wlr-layer-shell surface on the overlay layer (namespace
 `claude-cu-overlay`, exclusive zone -1, no keyboard interactivity, empty input
-region). The renderer, the JSON-lines protocol (protocol 1: commands on stdin,
+region). The edge indicator is Claude Desktop 19.9903.0's: one static 4 px rim
+in rgb(198,97,63) for both `look` values, no blur and no pulse (`look: "rim"`
+adds the arrow and press ring). The renderer, the JSON-lines protocol (protocol 1: commands on stdin,
 events on stdout) and the exit codes are the shared
 [cu-overlay](https://github.com/patrickjaja/cu-overlay) crate's; the same
 subcommand exists in wlroots-bridge. It needs no portal session and no daemon,
@@ -319,7 +321,7 @@ compositor):
 ```
 
 `overlay`: `zwlr_layer_shell_v1` is advertised. `overlay_alpha_modifier`: also
-`wp_alpha_modifier_v1` (fades, glow pulse, capture hide without redrawing).
+`wp_alpha_modifier_v1` (fades, capture hide without redrawing).
 `overlay_fractional_scale`: also `wp_fractional_scale_manager_v1` and
 `wp_viewporter` (crisp at fractional scales). `session_overlay_opt_out`: this
 build honors `KWIN_PORTAL_BRIDGE_SESSION_OVERLAY=0`.
