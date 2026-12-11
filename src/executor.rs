@@ -503,15 +503,15 @@ fn parse_key_sequence(key_sequence: &str) -> Result<Vec<String>> {
 fn key_name_to_key_code(name: &str) -> Result<i32> {
     let normalized = name.trim().to_ascii_lowercase();
     let code = match normalized.as_str() {
-        "ctrl" | "control" | "leftctrl" => 29,
-        "shift" | "leftshift" => 42,
+        "ctrl" | "control" | "leftctrl" | "lctrl" | "lcontrol" | "rctrl" | "rcontrol" => 29,
+        "shift" | "leftshift" | "lshift" | "rshift" => 42,
         "alt" | "option" | "leftalt" => 56,
-        "meta" | "super" | "command" | "cmd" | "leftmeta" => 125,
+        "meta" | "super" | "command" | "cmd" | "leftmeta" | "win" | "windows" => 125,
         "enter" | "return" => 28,
         "tab" => 15,
         "space" => 57,
         "backspace" => 14,
-        "delete" => 111,
+        "delete" | "del" => 111,
         "esc" | "escape" => 1,
         "up" => 103,
         "down" => 108,
@@ -697,8 +697,8 @@ fn rect_contains_point(rect: &crate::model::Rect, x: i32, y: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        hidden_bundle_ids, is_activatable_window, is_window_allowed, select_hide_candidates,
-        to_app_refs, windows_to_change,
+        hidden_bundle_ids, is_activatable_window, is_window_allowed, key_name_to_key_code,
+        parse_key_sequence, select_hide_candidates, to_app_refs, windows_to_change,
     };
 
     const BRIDGE_BUNDLE_ID: &str = env!("CARGO_PKG_NAME");
@@ -821,5 +821,66 @@ mod tests {
 
         let allowed = vec!["org.kde.kcalc".to_owned()];
         assert!(!is_window_allowed(&window, &allowed, "claude", &idx));
+    }
+
+    #[test]
+    fn modifier_aliases_map_like_their_canonical_name() {
+        for (alias, canonical) in [
+            ("win", "super"),
+            ("windows", "super"),
+            ("option", "alt"),
+            ("lctrl", "ctrl"),
+            ("lcontrol", "ctrl"),
+            ("rctrl", "ctrl"),
+            ("rcontrol", "ctrl"),
+            ("lshift", "shift"),
+            ("rshift", "shift"),
+            ("del", "delete"),
+        ] {
+            assert_eq!(
+                key_name_to_key_code(alias).unwrap(),
+                key_name_to_key_code(canonical).unwrap(),
+                "{alias} should map like {canonical}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_names_ignore_case_and_spaces() {
+        for (name, canonical) in [
+            ("Win", "super"),
+            ("WINDOWS", "super"),
+            (" Option ", "alt"),
+            ("LCtrl", "ctrl"),
+            ("RControl", "ctrl"),
+            ("rSHIFT", "shift"),
+            ("DEL", "delete"),
+        ] {
+            assert_eq!(
+                key_name_to_key_code(name).unwrap(),
+                key_name_to_key_code(canonical).unwrap(),
+                "{name:?} should map like {canonical}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_chords_split_into_key_names() {
+        let parts = parse_key_sequence(" Win + D ").unwrap();
+        assert_eq!(parts, vec!["Win", "D"]);
+        let codes = parts
+            .iter()
+            .map(|name| key_name_to_key_code(name).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(codes[0], 125);
+        assert_eq!(
+            codes,
+            parse_key_sequence("super+d")
+                .unwrap()
+                .iter()
+                .map(|n| key_name_to_key_code(n).unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert!(key_name_to_key_code("nosuchkey").is_err());
     }
 }
