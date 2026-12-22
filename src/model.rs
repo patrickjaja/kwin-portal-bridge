@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::desktop_apps::AliasIndex;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "mcp", derive(JsonSchema))]
 pub struct Rect {
     pub x: i32,

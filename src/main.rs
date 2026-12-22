@@ -10,11 +10,13 @@ mod exclude_state;
 mod executor;
 mod json;
 mod kwin;
+mod kwin_script;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod model;
 mod overlay;
 mod portal;
+mod quick_write;
 mod session_overlay;
 mod settle;
 mod stop_marker;
@@ -56,14 +58,24 @@ fn session_started() -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
-    // Bad usage exits 2 inside `parse`.
-    let cli = Cli::parse();
+    // Bad usage exits 2 inside `parse_from`.
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "quick-write") {
+        args = quick_write::known_args(args);
+    }
+    let cli = Cli::parse_from(args);
 
     // overlay: before tracing and before any tokio runtime. cu-overlay owns
     // stdin / stdout (protocol lines only), the parent-death watch and the
     // exit code, and blocks on its own Wayland connection.
     if matches!(cli.command, Command::Overlay) {
         return overlay::run();
+    }
+    // quick-write: the same, with threads and runtimes of its own.
+    match &cli.command {
+        Command::QuickWrite(args) => return quick_write::run(args),
+        Command::QuickWriteGuard(args) => return quick_write::guard::run(args),
+        _ => {}
     }
 
     match tokio::runtime::Builder::new_multi_thread()
@@ -150,6 +162,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::AbortWatch => unreachable!("abort-watch is dispatched in main"),
         Command::Overlay => unreachable!("overlay is dispatched in main"),
+        Command::QuickWrite(_) | Command::QuickWriteGuard(_) => {
+            unreachable!("quick-write is dispatched in main")
+        }
         Command::SessionEnd => {
             print_json(&stop_session_daemon().await?)?;
         }
@@ -371,6 +386,9 @@ async fn run(cli: Cli) -> Result<()> {
             };
             print_json(&cu_atspi::act(&request).await?)?;
         }
+        Command::AxFocused { ax } => {
+            print_json(&cu_atspi::focused(&ax.request()).await)?;
+        }
         Command::AxFeatures => unreachable!("ax-features is dispatched in main"),
         Command::TeachOverlayPreview {
             payload,
@@ -401,6 +419,7 @@ fn is_ax_command(command: &Command) -> bool {
             | Command::AxRestore { .. }
             | Command::AxFind { .. }
             | Command::AxAction { .. }
+            | Command::AxFocused { .. }
     )
 }
 

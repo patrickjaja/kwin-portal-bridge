@@ -305,7 +305,7 @@ fn doctor_has_an_atspi_key_without_a_bus() {
     assert!(atspi["error"].is_string(), "{atspi}");
     assert_eq!(
         atspi["features"].as_array().map(Vec::len),
-        Some(13),
+        Some(14),
         "{atspi}"
     );
 }
@@ -323,7 +323,7 @@ fn ax_features_prints_the_list_without_any_bus() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["ax_features"].as_array().map(Vec::len), Some(13));
+    assert_eq!(value["ax_features"].as_array().map(Vec::len), Some(14));
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
@@ -479,4 +479,36 @@ fn overlay_without_a_display_prints_one_fatal_error_line_and_exits_2() {
     // The capture-exclusion helper left no record behind.
     let records = env.runtime.join("kwin-portal-bridge/cu-overlay");
     assert!(!records.exists() || dir_is_empty(&records));
+}
+
+#[test]
+fn quick_write_outside_kde_says_why_and_ignores_unknown_arguments() {
+    let own = std::process::id().to_string();
+    let args = [
+        "quick-write",
+        "--own-pid",
+        &own,
+        "--hud-title",
+        "x",
+        "--from-the-future",
+        "1",
+    ];
+    let v = Isolated::new().json(&args);
+    assert_eq!(v["ev"], "unavailable", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("KDE Plasma"), "{v}");
+}
+
+#[test]
+fn doctor_has_a_quick_write_key() {
+    let v = Isolated::new().json(&["doctor"]);
+    let q = &v["quickWrite"];
+    assert_eq!(q["available"], false, "{q}");
+    assert!(q["reason"].is_string(), "{q}");
+    for k in ["keys", "hud"] {
+        assert_eq!(q[k], "none", "{k}");
+    }
+    for k in ["stray", "swallow", "clipboard", "hudOverFullscreen"] {
+        assert_eq!(q[k], false, "{k}");
+    }
+    assert_eq!(q["notes"], serde_json::json!([]));
 }

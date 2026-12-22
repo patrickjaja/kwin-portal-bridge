@@ -30,8 +30,10 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use dbus::blocking::Connection;
+
+use crate::kwin_script::{self, KWin};
 
 /// `window.layer` of a layer-shell surface on the overlay layer
 /// (`KWin::Layer::OverlayLayer`).
@@ -119,37 +121,23 @@ impl ExclusionGuard {
 }
 
 fn load_and_run(conn: &Connection, file: &Path, plugin: &str) -> Result<()> {
-    let scripting = conn.with_proxy("org.kde.KWin", "/Scripting", DBUS_TIMEOUT);
+    let file = file.to_str().context("script path is not valid UTF-8")?;
     // A script of this name can only be left over from a process that had
     // this pid and start time, i.e. never; unload defensively anyway.
     unload(conn, plugin);
-    let (id,): (i32,) = scripting
-        .method_call(
-            "org.kde.kwin.Scripting",
-            "loadScript",
-            (
-                file.to_str().context("script path is not valid UTF-8")?,
-                plugin,
-            ),
-        )
-        .context("KWin loadScript failed")?;
-    if id < 0 {
-        bail!("KWin refused to load `{plugin}`");
-    }
-    conn.with_proxy(
-        "org.kde.KWin",
-        format!("/Scripting/Script{id}"),
-        DBUS_TIMEOUT,
-    )
-    .method_call::<(), _, _, _>("org.kde.kwin.Script", "run", ())
-    .context("KWin Script.run failed")?;
-    Ok(())
+    kwin_script::start(&kwin(conn, file), plugin)
 }
 
 fn unload(conn: &Connection, plugin: &str) {
-    let _: Result<(bool,), _> = conn
-        .with_proxy("org.kde.KWin", "/Scripting", DBUS_TIMEOUT)
-        .method_call("org.kde.kwin.Scripting", "unloadScript", (plugin,));
+    let _ = kwin_script::remove(&kwin(conn, ""), plugin);
+}
+
+fn kwin<'a>(conn: &'a Connection, file: &'a str) -> KWin<'a, impl Fn() -> Duration> {
+    KWin {
+        conn,
+        file,
+        timeout: || DBUS_TIMEOUT,
+    }
 }
 
 /// Unload the scripts of overlay processes that are gone and drop their

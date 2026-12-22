@@ -33,6 +33,46 @@ impl TokenStore {
         })
     }
 
+    /// Quick write's own keyboard permission, one per app id: a separate grant
+    /// from the screen-sharing session above. Creates nothing yet.
+    pub fn quick_write(app_id: &str) -> Result<Self> {
+        let dir = crate::util::state_base()?.join("kwin-portal-bridge");
+        let plain = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
+        let name: String = app_id
+            .chars()
+            .map(|c| if plain(c) { c } else { '_' })
+            .collect();
+        Ok(Self {
+            path: dir.join(format!("quick-write-token-{name}.json")),
+        })
+    }
+
+    /// Next to a [`Self::quick_write`] token: the user said no to the dialog.
+    fn denied_path(&self) -> PathBuf {
+        self.path.with_extension("denied")
+    }
+
+    pub fn is_denied(&self) -> bool {
+        self.denied_path().exists()
+    }
+
+    /// Remember (or forget) that the user said no.
+    pub fn set_denied(&self, denied: bool) -> Result<()> {
+        let path = self.denied_path();
+        if denied {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir).context("failed to create token store directory")?;
+            }
+            return fs::write(&path, b"").context("failed to remember the refusal");
+        }
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).context("failed to forget the refusal")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Delete the stored token. Returns whether there was one.
     pub fn remove(&self) -> Result<bool> {
         match fs::remove_file(&self.path) {
@@ -73,6 +113,7 @@ impl TokenStore {
             .path
             .parent()
             .context("restore token path has no parent directory")?;
+        fs::create_dir_all(dir).context("failed to create token store directory")?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)
             .context("failed to create restore token temp file")?;
         temp.write_all(payload.as_bytes())
@@ -107,6 +148,24 @@ mod tests {
         assert_eq!(store.load().unwrap(), None);
         assert!(sibling.exists(), "other state must be left alone");
         assert!(!store.remove().unwrap(), "second removal finds nothing");
+    }
+
+    #[test]
+    fn a_refusal_is_remembered_until_it_is_forgotten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = TokenStore {
+            path: tmp.path().join("quick-write-token-a.json"),
+        };
+        assert!(!store.is_denied());
+        store.set_denied(true).unwrap();
+        assert!(store.is_denied());
+        let other = TokenStore {
+            path: tmp.path().join("quick-write-token-b.json"),
+        };
+        assert!(!other.is_denied(), "one per app id");
+        store.set_denied(false).unwrap();
+        store.set_denied(false).unwrap();
+        assert!(!store.is_denied());
     }
 
     #[test]

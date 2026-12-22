@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use dbus::blocking::{Connection, SyncConnection};
@@ -11,6 +11,7 @@ use dbus::message::MatchRule;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::kwin_script::{self, Journal, Short};
 use crate::model::{
     CursorPosition, ExcludeUpdate, Rect, ScreenInfo, WindowControlResult, WindowInfo,
 };
@@ -26,7 +27,7 @@ const SCRIPT_OUTPUT_MAX_POLLS: usize = 20;
 const ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(60);
 const ACTIVATION_MAX_POLLS: usize = 10;
 const BRIDGE_PATH: &str = "/Bridge";
-const BRIDGE_INTERFACE: &str = "org.kde.KWinPortalBridge";
+pub(crate) const BRIDGE_INTERFACE: &str = "org.kde.KWinPortalBridge";
 
 pub struct KWinBackend;
 
@@ -97,7 +98,7 @@ impl KWinBackend {
     pub fn activate_window(&self, window_id: &str) -> Result<()> {
         let script = format!("const TARGET_WINDOW = {window_id:?};\n{SCRIPT_ACTIVATE_WINDOW}");
 
-        run_script("kwin-portal-bridge-activate", &script, false)?;
+        run_script("kwin-portal-bridge-activate", &script, false, None, None)?;
 
         // The activation above is asynchronous: KWin may not have switched the
         // active window by the time the next read returns. Poll until the
@@ -208,7 +209,7 @@ struct AxWindowLookup {
 
 /// A JS string literal for a generated KWin script. serde_json leaves
 /// U+2028/U+2029 unescaped, which older JS engines reject inside literals.
-fn js_string(value: &str) -> Result<String> {
+pub(crate) fn js_string(value: &str) -> Result<String> {
     Ok(serde_json::to_string(value)?
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029"))
@@ -218,19 +219,41 @@ fn parse_payload<T: DeserializeOwned>(payload: String) -> Result<T> {
     serde_json::from_str(&payload).context("failed to decode KWin JSON payload")
 }
 
-fn run_json_script(script_name: &str, script_body: &str) -> Result<String> {
-    let payload = run_script(script_name, script_body, true)?;
+pub(crate) fn run_json_script(script_name: &str, script_body: &str) -> Result<String> {
+    let payload = run_script(script_name, script_body, true, None, None)?;
     payload.ok_or_else(|| anyhow!("KWin script finished without a result payload"))
+}
+
+/// [`run_json_script`] for callers that must answer in time: gives up after
+/// `limit`, whatever KWin does. `journal`: see [`Journal`].
+pub(crate) fn run_json_script_within(
+    script_name: &str,
+    script_body: &str,
+    limit: Duration,
+    journal: &Journal,
+) -> Result<String> {
+    let until = Instant::now() + limit;
+    run_script(script_name, script_body, true, Some(until), Some(journal))?
+        .ok_or_else(|| anyhow!("KWin script finished without a result payload"))
+}
+
+/// Per D-Bus call: the usual limit, or what is left until `until`.
+fn call_timeout(until: Option<Instant>) -> Duration {
+    until.map_or(DBUS_TIMEOUT, |t| {
+        t.saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(50), DBUS_TIMEOUT)
+    })
 }
 
 fn run_script(
     script_name: &str,
     script_body: &str,
     require_result: bool,
+    until: Option<Instant>,
+    journal: Option<&Journal>,
 ) -> Result<Option<String>> {
     let kwin_conn =
         Connection::new_session().context("failed to connect to the session bus for KWin")?;
-    let kwin_proxy = kwin_conn.with_proxy("org.kde.KWin", "/Scripting", DBUS_TIMEOUT);
 
     let receiver_conn =
         SyncConnection::new_session().context("failed to create a session bus receiver")?;
@@ -252,53 +275,38 @@ fn run_script(
     );
 
     let mut script_file = tempfile::NamedTempFile::with_prefix("kwin-portal-bridge-")?;
-    script_file.write_all(render_script(&dbus_addr, script_body).as_bytes())?;
+    let unique_name = format!("{script_name}-{}", unique_suffix());
+    let script = render_script(&dbus_addr, script_body);
+    script_file.write_all(script.as_bytes())?;
+    script_file.write_all(kwin_script::unload_itself(&unique_name).as_bytes())?;
     let script_path = script_file.into_temp_path();
 
-    let unique_name = format!("{script_name}-{}", unique_suffix());
-    let (script_id,): (i32,) = kwin_proxy
-        .method_call(
-            "org.kde.kwin.Scripting",
-            "loadScript",
-            (
-                script_path
-                    .to_str()
-                    .context("temporary KWin script path is not valid UTF-8")?,
-                unique_name,
-            ),
-        )
-        .context("failed to load the temporary KWin script")?;
-
-    if script_id < 0 {
-        bail!("KWin refused to load script `{script_name}`");
-    }
-
-    let script_proxy = kwin_conn.with_proxy(
-        "org.kde.KWin",
-        format!("/Scripting/Script{script_id}"),
-        DBUS_TIMEOUT,
-    );
-
-    let _: () = script_proxy
-        .method_call("org.kde.kwin.Script", "run", ())
-        .context("failed to run the KWin script")?;
+    let file = script_path
+        .to_str()
+        .context("temporary KWin script path is not valid UTF-8")?
+        .to_owned();
+    let kwin = kwin_script::KWin {
+        conn: &kwin_conn,
+        file: &file,
+        timeout: || call_timeout(until),
+    };
+    let loaded = Short::start(&kwin, &unique_name, journal)
+        .with_context(|| format!("failed to run the KWin script `{script_name}`"))?;
+    // KWin has read it: a process that is killed from here on leaves no file.
+    drop(script_path);
 
     for _ in 0..SCRIPT_OUTPUT_MAX_POLLS {
         receiver_conn
-            .process(SCRIPT_OUTPUT_POLL_INTERVAL)
+            .process(SCRIPT_OUTPUT_POLL_INTERVAL.min(call_timeout(until)))
             .context("failed while waiting for KWin script output")?;
 
-        if messages_include_terminal_event(&messages)? {
+        if messages_include_terminal_event(&messages)? || until.is_some_and(|t| Instant::now() >= t)
+        {
             break;
         }
     }
 
-    if let Err(error) = script_proxy.method_call::<(), _, _, _>("org.kde.kwin.Script", "stop", ()) {
-        let message = format!("{error:#}");
-        if !message.contains("No such object path") {
-            return Err(error).context("failed to stop the KWin script");
-        }
-    }
+    drop(loaded);
 
     let received = messages
         .lock()
@@ -341,7 +349,7 @@ fn unique_suffix() -> String {
     format!("{}-{micros}", std::process::id())
 }
 
-fn render_script(dbus_addr: &str, script_body: &str) -> String {
+pub(crate) fn render_script(dbus_addr: &str, script_body: &str) -> String {
     let overlay_names_json =
         serde_json::to_string(util::bridge_overlay_names()).unwrap_or_else(|_| "[]".to_owned());
     // The `const` declarations must precede SCRIPT_HEADER: KWin's QJSEngine

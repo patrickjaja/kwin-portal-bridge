@@ -55,6 +55,18 @@ pub async fn report() -> Value {
             .map_or(Value::Null, |bus| Value::from(pick(bus).as_str()))
     };
 
+    let globals = wayland
+        .recv_timeout(WAYLAND_PROBE_TIMEOUT.saturating_sub(wayland_started.elapsed()))
+        .ok()
+        .flatten();
+    let quick_write = crate::quick_write::doctor(
+        bus.as_ref().is_ok_and(|bus| bus.kwin == NameState::Running),
+        bus.as_ref()
+            .is_ok_and(|bus| bus.kglobalaccel == NameState::Running),
+        globals.is_some_and(|g| g.data_control),
+        atspi["bus"] == true,
+    );
+
     json!({
         "contract": 1,
         "bridge": env!("CARGO_PKG_NAME"),
@@ -87,13 +99,9 @@ pub async fn report() -> Value {
         "atspi": atspi,
         // Additive: what the `overlay` subcommand can do here, and that
         // KWIN_PORTAL_BRIDGE_SESSION_OVERLAY=0 is honored.
-        "capabilities": capabilities(
-            wayland
-                .recv_timeout(WAYLAND_PROBE_TIMEOUT.saturating_sub(wayland_started.elapsed()))
-                .ok()
-                .flatten()
-                .as_ref()
-        ),
+        "capabilities": capabilities(globals.as_ref()),
+        // Additive: what the `quick-write` subcommand can do here.
+        "quickWrite": quick_write,
     })
 }
 
@@ -104,6 +112,8 @@ struct OverlayGlobals {
     alpha_modifier: bool,
     fractional_scale: bool,
     viewporter: bool,
+    /// `ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`.
+    data_control: bool,
 }
 
 impl OverlayGlobals {
@@ -115,6 +125,9 @@ impl OverlayGlobals {
                 "wp_alpha_modifier_v1" => globals.alpha_modifier = true,
                 "wp_fractional_scale_manager_v1" => globals.fractional_scale = true,
                 "wp_viewporter" => globals.viewporter = true,
+                "ext_data_control_manager_v1" | "zwlr_data_control_manager_v1" => {
+                    globals.data_control = true;
+                }
                 _ => {}
             }
         }
@@ -182,7 +195,7 @@ fn probe_wayland() -> Option<OverlayGlobals> {
 }
 
 /// The bridge serves this session when it is KDE Plasma on Wayland.
-fn kde_wayland_session() -> bool {
+pub(crate) fn kde_wayland_session() -> bool {
     let kde = crate::desktop_apps::current_desktops().contains("kde");
     let wayland = std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value == "wayland")
         || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());

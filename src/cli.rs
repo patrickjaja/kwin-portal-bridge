@@ -26,6 +26,17 @@ pub enum Command {
     /// Watch for the user's Escape (kglobalaccel global shortcut) while Computer Use runs;
     /// JSON lines on stdout, `suspend` / `resume` on stdin (optional part of the CLI contract).
     AbortWatch,
+    /// Long-running desktop side of Quick write (optional contract addition):
+    /// JSON lines, requests on stdin, events and responses on stdout.
+    ///
+    /// Hold keys, focused-field probe, clipboard, paste and the placement of
+    /// the Quick write card, protocol 1. A desktop that cannot be served
+    /// answers one `unavailable` line and exits 0. Ends on stdin EOF, `quit`,
+    /// SIGTERM or the end of `--own-pid`, and removes everything it added.
+    QuickWrite(crate::quick_write::QuickWriteArgs),
+    /// Cleans up after a killed `quick-write`, which starts it.
+    #[command(hide = true)]
+    QuickWriteGuard(crate::quick_write::guard::GuardArgs),
     /// Draw Claude's Computer Use edge indicator and drawn cursor (cu-overlay protocol
     /// 1): commands as JSON lines on stdin, events on stdout (optional part of the CLI contract).
     ///
@@ -279,6 +290,11 @@ pub enum Command {
     },
     /// Print the accessibility features of this build as JSON (opens no bus).
     AxFeatures,
+    /// The element with keyboard focus (role, selection, caret, takes text).
+    AxFocused {
+        #[command(flatten)]
+        ax: cu_atspi::cli::AxFocusedFlags,
+    },
 }
 
 #[cfg(test)]
@@ -548,7 +564,7 @@ mod tests {
             .map(|feature| feature.as_str().unwrap())
             .collect();
         assert_eq!(listed, cu_atspi::features());
-        assert_eq!(listed.len(), 13);
+        assert_eq!(listed.len(), 14);
     }
 
     #[test]

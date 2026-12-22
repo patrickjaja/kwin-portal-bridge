@@ -61,10 +61,10 @@ pub const ACTION: &str = "_k_session:claude-cu-abort-escape";
 pub const ACTION_FRIENDLY: &str = "Stop Computer Use (Escape)";
 
 pub const KGA_NAME: &str = "org.kde.kglobalaccel";
-const KGA_PATH: &str = "/kglobalaccel";
-const KGA_IFACE: &str = "org.kde.KGlobalAccel";
-const COMPONENT_IFACE: &str = "org.kde.kglobalaccel.Component";
-const NO_SUCH_COMPONENT: &str = "org.kde.kglobalaccel.NoSuchComponent";
+pub(crate) const KGA_PATH: &str = "/kglobalaccel";
+pub(crate) const KGA_IFACE: &str = "org.kde.KGlobalAccel";
+pub(crate) const COMPONENT_IFACE: &str = "org.kde.kglobalaccel.Component";
+pub(crate) const NO_SUCH_COMPONENT: &str = "org.kde.kglobalaccel.NoSuchComponent";
 const BUS_NAME: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 
@@ -74,16 +74,16 @@ const BUS_PATH: &str = "/org/freedesktop/DBus";
 pub const QT_KEY_ESCAPE: i32 = 0x0100_0000;
 
 /// `KGlobalAccelD::SetShortcutFlag`.
-const SET_PRESENT: u32 = 2;
-const NO_AUTOLOADING: u32 = 4;
+pub(crate) const SET_PRESENT: u32 = 2;
+pub(crate) const NO_AUTOLOADING: u32 = 4;
 
 /// `KGlobalAccel::MatchType`, sent as `(i)`: exactly bare Escape.
-const MATCH_EQUAL: i32 = 0;
+pub(crate) const MATCH_EQUAL: i32 = 0;
 /// `KGlobalAccel::MatchType::Shadows`: every sequence that contains Escape
 /// (`Esc, X`, `Ctrl+X, Esc`, `A, Esc, B`). A bare Escape grab would break
 /// them: kglobalaccel matches the last key first. (`Shadowed`, 2, can never
 /// match a one-key query.)
-const MATCH_SHADOWS: i32 = 1;
+pub(crate) const MATCH_SHADOWS: i32 = 1;
 
 /// How long `resume` keeps Escape released (and reporting muted) after the
 /// caller's injected Escape was sent. Portal key events reach KWin
@@ -481,7 +481,7 @@ fn log(message: &str) {
     eprintln!("[kwin-portal-bridge] abort-watch: {message}");
 }
 
-fn dbus_err(context: &str, e: dbus::Error) -> BoxError {
+pub(crate) fn dbus_err(context: &str, e: dbus::Error) -> BoxError {
     format!(
         "{context}: {}",
         e.message().or(e.name()).unwrap_or("D-Bus error")
@@ -491,7 +491,7 @@ fn dbus_err(context: &str, e: dbus::Error) -> BoxError {
 
 /// A private session-bus connection within [`CALL_TIMEOUT`] (libdbus has no
 /// connect timeout; a hung bus must not hang arming).
-fn connect_bounded() -> Result<Connection, BoxError> {
+pub(crate) fn connect_bounded() -> Result<Connection, BoxError> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("session-bus-connect".to_owned())
@@ -511,7 +511,7 @@ fn connect_bounded() -> Result<Connection, BoxError> {
 }
 
 /// One method call without auto-start, bounded by [`CALL_TIMEOUT`].
-fn call(
+pub(crate) fn call(
     conn: &Connection,
     dest: &str,
     path: &str,
@@ -547,7 +547,7 @@ fn bus_id(conn: &Connection) -> Result<String, BoxError> {
 }
 
 /// The unique name owning `org.kde.kglobalaccel`, or why there is none.
-fn kglobalaccel_owner(conn: &Connection) -> Result<String, BoxError> {
+pub(crate) fn kglobalaccel_owner(conn: &Connection) -> Result<String, BoxError> {
     match bus_call(conn, "GetNameOwner", |m| m.append1(KGA_NAME)) {
         Ok(reply) => Ok(reply.read1::<String>().map_err(|e| e.to_string())?),
         Err(e) if e.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") => Err(format!(
@@ -705,7 +705,7 @@ impl Kglobalaccel for DbusKga {
 }
 
 /// `AddMatch` with our own timeout (dbus-rs uses 5 s).
-fn add_match(conn: &Connection, rule: &str) -> Result<(), BoxError> {
+pub(crate) fn add_match(conn: &Connection, rule: &str) -> Result<(), BoxError> {
     bus_call(conn, "AddMatch", |m| m.append1(rule))
         .map(|_| ())
         .map_err(|e| dbus_err("session bus AddMatch", e))

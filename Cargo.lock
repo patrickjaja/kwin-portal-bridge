@@ -807,7 +807,7 @@ dependencies = [
 [[package]]
 name = "cu-atspi"
 version = "0.1.0"
-source = "git+https://github.com/patrickjaja/cu-atspi?rev=581e769b2df1ca34c5839f6616ed0e2710f9702b#581e769b2df1ca34c5839f6616ed0e2710f9702b"
+source = "git+https://github.com/patrickjaja/cu-atspi?rev=f75d1b79637b8d3da4612ee773146224a9fb4d9f#f75d1b79637b8d3da4612ee773146224a9fb4d9f"
 dependencies = [
  "atspi-common",
  "clap",
@@ -2040,6 +2040,8 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "wl-clipboard-rs",
 ]
 

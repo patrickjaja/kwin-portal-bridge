@@ -82,7 +82,7 @@ pub struct ClosedSignal {
 }
 
 impl ClosedSignal {
-    async fn subscribe(
+    pub(crate) async fn subscribe(
         connection: &ashpd::zbus::Connection,
         session: &ashpd::desktop::Session<RemoteDesktop>,
     ) -> Result<Self> {

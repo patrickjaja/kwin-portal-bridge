@@ -326,6 +326,55 @@ compositor):
 `wp_viewporter` (crisp at fractional scales). `session_overlay_opt_out`: this
 build honors `KWIN_PORTAL_BRIDGE_SESSION_OVERLAY=0`.
 
+## `quick-write`: dictation into any app (optional contract addition)
+
+`kwin-portal-bridge quick-write --own-pid <pid> --hud-title <title> --app-id <id> --x11-bridge <path> [--ax-lease]`
+is the desktop side of Claude Desktop's Quick write on Plasma 6.6+ Wayland: one
+process per app run, JSON lines both ways (protocol 1, shared with
+wlroots-bridge). It needs no Computer Use session and never captures the screen.
+
+A child that was only started looks and touches nothing: the app asks "is Quick
+write available?" with it each time its settings open. Nothing is loaded into
+KWin then, so `probe` answers `unreadable` without window data. `activate` brings
+up everything in the table, `deactivate` takes it down again.
+
+| Part | How |
+|---|---|
+| Hold keys | `x11-bridge hold-watch` on XWayland, which only listens. KWin's own setting "Legacy X11 App Support" decides what it sees: with "never" there is no hold key, with the default a letter typed under Right Shift or AltGr is not seen. The setting is changed only when the user asks for it (`setup-run`) |
+| Escape, Return, Tab, page keys while a card is up | kglobalaccel session shortcuts, component `claude-quick-write-<app id>`; Escape also together with the hold keys. A key the user already bound stays theirs |
+| Hold keys and the lock | a hold key that is released while the screen is locked stays pressed for XWayland: the first hold after unlocking does nothing, the second works |
+| Windows and the card | one KWin script loaded while the process runs, plus short ones per request that unload themselves. The card is kept above, out of the task bar, bottom centre, and has the keyboard only when `focus` asked for it: when the window under it closes, the one used before gets it (on the same desktop and activity). It is not visible above a fullscreen window until it has the focus |
+| Focused field | AT-SPI (`cu-atspi`). `--ax-lease` keeps KDE's accessibility switch on while the process runs, because Qt apps answer only then |
+| Clipboard | data-control, all formats; the text carries `x-kde-passwordManagerHint`, so Klipper does not record it. A saved copy is put back with that mark only if it had it. Klipper's own notes (`application/x-kde-onlyReplaceEmpty`, `application/x-kde-syncselection`, `x-kde-force-image-copy`) are neither saved nor offered: KWin refuses a source with the first one |
+| Paste | a RemoteDesktop portal session for the keyboard only, with its own remembered permission (`quick-write-token-<app id>.json`). Plasma asks once and then shows a short notice at each start; a "no" is remembered and asked again only on request. Ctrl+V is pressed on the key that is V on the active layout; a layout without Latin letters (Russian, Greek) uses the key that is V on the user's other layouts, or Shift+Insert when all layouts are like that. Nothing is pressed when the keymap cannot be read, a Latin layout has no V, those other layouts disagree, or the active layout is unknown and the layouts would need different keys |
+| Lock | logind `LockedHint`, else `org.freedesktop.ScreenSaver`: ends a hold. For each `paste` both are asked at that moment; "locked" from one of them or no answer from both refuses it |
+
+`paste` answers `{"pasted":false,"reason":"..."}` when no key was pressed. A request
+that is older than 2.5 s is refused (`PASTE_MAX_AGE` in `src/quick_write/mod.rs`),
+because the app gives up after 3 s and may have put the old clipboard back. A
+portal session that failed to open or was lost (the portal was restarted) is
+opened again by the next `paste` or `recheck`; a `paste` does that only with a
+remembered permission and waits for it until it is 1.9 s old. Until then
+`caps.paste` is `failed` and the step `kde-allow-paste` is open. When KDE's part of the
+portal does not answer, no key is pressed: it would arrive later, in any window.
+
+On every exit (stdin EOF, `quit`, signals, the app's end) all of it is removed. Keys
+that the app does not ask for again within 30 s go back to the other apps.
+kglobalaccel keeps shortcuts of a killed program, which would leave Escape and
+Return dead in every app, so a small guard process (`quick-write-guard`) waits
+for the end of `quick-write` and removes what is left: first the keys, then the
+KWin scripts and the accessibility lease. It runs from a copy in memory, because an
+AppImage's file system goes away with the app. Should both be killed, the loaded KWin
+script notices it within 2 s and unregisters the keys. The accessibility switch
+then stays on: a `quick-write` that is only started leaves it alone, the next
+`activate` takes the lease over, and the switch goes off when that one ends (a
+`doctor` call also puts it back). Both processes hold
+`$XDG_RUNTIME_DIR/claude-quick-write/<app id>.lock`, and a new `quick-write`
+waits for it.
+
+`doctor` reports `quickWrite`: `available`, `reason`, the capabilities, `notes`
+(limits, for users) and `setup` (steps that are open for the user).
+
 ## License
 
 TBD.
