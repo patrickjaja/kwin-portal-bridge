@@ -2,11 +2,13 @@
 //! of upstream's own X11 probe. Unknown never becomes `ready`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cu_atspi::{FocusOutcome, FocusRequest, FocusedElement};
 use serde_json::{Map, Value, json};
 
+use super::lease::Holds;
 use super::windows::{HudMatch, Win, Windows};
 use crate::model::Rect;
 
@@ -311,25 +313,73 @@ fn read_field(win: &Win, limit: Duration) -> Option<Box<FocusedElement>> {
     }
 }
 
+/// One answer.
+struct Look {
+    answer: Value,
+    /// The application was asked for its field and did not tell.
+    unread: bool,
+}
+
+/// `look`, and once more when the accessibility switch was off as the hold
+/// began: the app may not have answered because of that. Never worse than the
+/// first look alone: the second one has to fit into what is left of
+/// [`PROBE_BUDGET`], and without its answer the first one counts.
+fn look_twice(
+    started: Instant,
+    holds: &Holds,
+    look: impl Fn() -> anyhow::Result<Look> + Send + 'static,
+) -> anyhow::Result<Value> {
+    let first = look()?;
+    // The second look will take about as long as the first one did.
+    let last_start = started + PROBE_BUDGET.saturating_sub(started.elapsed());
+    if !first.unread || !holds.was_off(last_start) || Instant::now() > last_start {
+        return Ok(first.answer);
+    }
+    // Questions about windows have limits of their own, which are longer.
+    let left = PROBE_BUDGET.saturating_sub(started.elapsed());
+    let second = super::with_deadline(left, move || look().ok());
+    Ok(second.unwrap_or(first).answer)
+}
+
 /// `target`: the window the card belongs to (0: unknown). While the card has
 /// the keyboard the answer is about that window: its identity is known, its
 /// field is not (it has no focus), so the verdict is `unreadable`.
 pub fn probe(
+    windows: &Arc<dyn Windows>,
+    own_pid: u32,
+    hud: &HudMatch,
+    target: u64,
+    holds: &Holds,
+) -> anyhow::Result<Value> {
+    let started = Instant::now();
+    let (windows, hud) = (windows.clone(), hud.clone());
+    look_twice(started, holds, move || {
+        look(&*windows, own_pid, &hud, target, started)
+    })
+}
+
+fn look(
     windows: &dyn Windows,
     own_pid: u32,
     hud: &HudMatch,
     target: u64,
-) -> anyhow::Result<Value> {
-    let started = Instant::now();
+    started: Instant,
+) -> anyhow::Result<Look> {
+    let sure = |answer| {
+        Ok(Look {
+            answer,
+            unread: false,
+        })
+    };
     let Some(mut win) = windows.focused()? else {
-        return Ok(no_window());
+        return sure(no_window());
     };
     loop {
         let who = subject(&win, own_pid, hud);
         if who == Subject::Hud {
             let owner = windows.by_id(target)?.filter(|w| w.id != win.id);
-            return Ok(
-                owner.map_or_else(no_window, |w| describe(&w, subject(&w, own_pid, hud), None))
+            return sure(
+                owner.map_or_else(no_window, |w| describe(&w, subject(&w, own_pid, hud), None)),
             );
         }
         let left = PROBE_BUDGET.saturating_sub(started.elapsed());
@@ -337,10 +387,11 @@ pub fn probe(
             Subject::Other => read_field(&win, FIELD_BUDGET.min(left)),
             _ => None,
         };
+        let unread = who == Subject::Other && win.pid.is_some() && field.is_none();
         // Window and field must belong together: the focus may have moved
         // while the application answered.
         let Some(now) = windows.focused()? else {
-            return Ok(no_window());
+            return sure(no_window());
         };
         let moved = now.id != win.id;
         win = now;
@@ -348,11 +399,10 @@ pub fn probe(
             continue;
         }
         let field = field.filter(|_| !moved);
-        return Ok(describe(
-            &win,
-            subject(&win, own_pid, hud),
-            field.as_deref(),
-        ));
+        return Ok(Look {
+            answer: describe(&win, subject(&win, own_pid, hud), field.as_deref()),
+            unread: unread && !moved,
+        });
     }
 }
 
@@ -478,6 +528,83 @@ mod tests {
         assert_eq!(verdict(Subject::Hud, Some(&f)), "unreadable");
     }
 
+    /// Looks that end like this, and how many there were.
+    fn looks(holds: &Holds, started: Instant, turns: Vec<anyhow::Result<Look>>) -> (Value, usize) {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (n, turns) = (count.clone(), std::sync::Mutex::new(turns));
+        let v = look_twice(started, holds, move || {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            turns.lock().unwrap().remove(0)
+        });
+        (v.unwrap(), count.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn turn(answer: &str, unread: bool) -> anyhow::Result<Look> {
+        Ok(Look {
+            answer: json!(answer),
+            unread,
+        })
+    }
+
+    #[test]
+    fn a_switch_that_was_off_gets_one_more_look() {
+        let turns = || vec![turn("a", true), turn("b", true)];
+        let h = Holds::found_it_off();
+        assert_eq!(looks(&h, Instant::now(), turns()), (json!("b"), 2));
+        assert_eq!(looks(&h, Instant::now(), turns()), (json!("a"), 1), "once");
+    }
+
+    #[test]
+    fn the_second_look_never_costs_the_first_answer() {
+        let off = Holds::found_it_off;
+        let turns = || vec![turn("a", true), turn("b", true)];
+        // More than half of the time is gone: a second one would not fit.
+        let late = Instant::now().checked_sub(PROBE_BUDGET * 2 / 3).unwrap();
+        assert_eq!(looks(&off(), late, turns()), (json!("a"), 1));
+        let over = Instant::now().checked_sub(PROBE_BUDGET * 2).unwrap();
+        assert_eq!(looks(&off(), over, turns()), (json!("a"), 1));
+        let turns = vec![turn("a", true), Err(anyhow::anyhow!("no answer"))];
+        assert_eq!(looks(&off(), Instant::now(), turns), (json!("a"), 2));
+        // It hangs: the first answer comes in time.
+        let started = Instant::now();
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let v = look_twice(started, &off(), move || {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                std::thread::sleep(PROBE_BUDGET * 3);
+            }
+            turn("a", true)
+        });
+        assert_eq!(v.unwrap(), "a");
+        assert!(started.elapsed() < PROBE_BUDGET * 2);
+    }
+
+    /// The look at the switch hangs, and nobody waits for it.
+    #[test]
+    fn no_wait_when_no_field_was_asked() {
+        let started = Instant::now();
+        let turns = vec![turn("a", false), turn("b", false)];
+        assert_eq!(looks(&Holds::hanging(), started, turns), (json!("a"), 1));
+        assert!(started.elapsed() < PROBE_BUDGET / 2);
+        // The card has the keyboard, or nobody knows whose window it is.
+        let card = Win {
+            pid: Some(42),
+            app_id: "com.anthropic.Claude".into(),
+            title: "Claude Quick write".into(),
+            ..win()
+        };
+        let owner = Win {
+            id: 7,
+            pid: Some(43),
+            ..win()
+        };
+        let nobody = Win { pid: None, ..win() };
+        for wins in [vec![card, owner], vec![nobody]] {
+            let l = look(&Fixed(wins), 42, &hud(), 7, started).unwrap();
+            assert_eq!(l.answer["verdict"], "unreadable");
+            assert!(!l.unread);
+        }
+    }
+
     #[test]
     fn own_windows() {
         let main = Win {
@@ -496,8 +623,8 @@ mod tests {
         assert_eq!(subject(&main, 43, &hud()), Subject::Other);
 
         let ask = |wins: &[&Win], target| {
-            let w = Fixed(wins.iter().map(|w| (*w).clone()).collect());
-            probe(&w, 42, &hud(), target).unwrap()
+            let w: Arc<dyn Windows> = Arc::new(Fixed(wins.iter().map(|w| (*w).clone()).collect()));
+            probe(&w, 42, &hud(), target, &Holds::default()).unwrap()
         };
         assert_eq!(ask(&[], 0)["verdict"], "no_window");
         assert_eq!(ask(&[&main], 0)["verdict"], "own_process");

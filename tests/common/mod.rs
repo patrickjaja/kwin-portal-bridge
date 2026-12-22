@@ -158,7 +158,7 @@ impl Desktop {
                     // It runs already: nobody gets a result.
                     return vec![ok];
                 }
-                let fixed = name == FIXED;
+                let fixed = name.starts_with(FIXED);
                 if self.hangs && !fixed {
                     return Vec::new();
                 }
@@ -313,11 +313,22 @@ pub fn start_with(
     program: &Path,
     x11_bridge: &Path,
 ) -> (Child, Receiver<Value>) {
+    start_as(bus, home, program, x11_bridge, "test.App")
+}
+
+/// A profile has an app id of its own.
+pub fn start_as(
+    bus: &Bus,
+    home: &Path,
+    program: &Path,
+    x11_bridge: &Path,
+    app_id: &str,
+) -> (Child, Receiver<Value>) {
     let run = home.join("run");
     std::fs::create_dir_all(&run).unwrap();
     let mut child = Command::new(program)
         .args(["quick-write", "--own-pid", &std::process::id().to_string()])
-        .args(["--hud-title", "x", "--app-id", "test.App", "--ax-lease"])
+        .args(["--hud-title", "x", "--app-id", app_id, "--ax-lease"])
         .arg("--x11-bridge")
         .arg(x11_bridge)
         .env_clear()

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use common::{Bus, Desktop, FIXED, Portal, Talk, WAIT, bus, code, start_with};
+use common::{Bus, Desktop, FIXED, Portal, Talk, WAIT, bus, code, files, start_as};
 use serde_json::{Value, json};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_kwin-portal-bridge");
@@ -24,8 +24,29 @@ fn watcher(home: &Path) -> PathBuf {
     path
 }
 
+/// A key watcher that reports a short hold for every `set-keys` with a key.
+fn holding_watcher(home: &Path) -> PathBuf {
+    let path = watcher(home);
+    let hold = |down| json!({"ev": "hold", "key": "dictate", "down": down});
+    let text = format!(
+        "#!/bin/sh\necho '{{\"ev\":\"ready\"}}'\nwhile read -r l; do case $l in *right-*) echo '{}'; echo '{}';; esac; done\n",
+        hold(true),
+        hold(false)
+    );
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
 fn run(bus: &Bus, home: &Path, program: &Path) -> (Child, Talk) {
-    let (mut child, rx) = start_with(bus, home, program, &watcher(home));
+    run_with(bus, home, program, &watcher(home))
+}
+
+fn run_with(bus: &Bus, home: &Path, program: &Path, watcher: &Path) -> (Child, Talk) {
+    run_as(bus, home, program, watcher, "test.App")
+}
+
+fn run_as(bus: &Bus, home: &Path, program: &Path, watcher: &Path, app_id: &str) -> (Child, Talk) {
+    let (mut child, rx) = start_as(bus, home, program, watcher, app_id);
     let talk = Talk::new(&mut child, rx);
     let ready = talk.lines.recv_timeout(WAIT).unwrap();
     assert_eq!(ready["ev"], "ready", "{ready}");
@@ -123,6 +144,110 @@ fn a_stale_accessibility_lease_ends_with_the_next_activation() {
     assert!(!bus.desktop().accessibility);
     drop(talk);
     assert_eq!(code(&mut child), Some(0));
+}
+
+/// A hold, and its first line.
+fn hold(talk: &mut Talk) {
+    let key = "right-control";
+    talk.events.clear();
+    talk.ask(json!({"op": "set-keys", "talk": "off", "card": "off", "dictate": key}));
+    assert!(talk.events.iter().any(|e| e["ev"] == "hold"), "a hold");
+}
+
+fn switched(bus: &Bus) -> usize {
+    let d = bus.desktop();
+    let sets = d.calls.iter().filter(|c| c.ends_with("Properties.Set"));
+    sets.count()
+}
+
+/// Another program turns the switch off while Quick write runs: the next hold
+/// turns it on, once, and the end still puts it back.
+#[test]
+fn a_hold_turns_the_accessibility_switch_on_again() {
+    for by_kill in [false, true] {
+        let Some(bus) = bus() else { return };
+        let home = tempfile::tempdir().unwrap();
+        let keys = holding_watcher(home.path());
+        let (mut child, mut talk) = run_with(&bus, home.path(), Path::new(PROGRAM), &keys);
+        activate(&mut talk);
+        assert!(bus.desktop().accessibility);
+        assert_eq!(switched(&bus), 1);
+        for n in 2..4 {
+            bus.desktop().accessibility = false;
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                !bus.desktop().accessibility,
+                "nothing happens between holds"
+            );
+            hold(&mut talk);
+            bus.until("on again", |d| d.accessibility);
+            assert_eq!(switched(&bus), n, "one write per hold that found it off");
+        }
+        if by_kill {
+            kill(child.id());
+            code(&mut child);
+        } else {
+            drop(talk);
+            assert_eq!(code(&mut child), Some(0));
+        }
+        bus.until("put back", |d| !d.accessibility);
+    }
+}
+
+/// On before Claude started: not ours, whatever happens to be held.
+#[test]
+fn a_switch_that_was_on_is_never_written() {
+    let Some(bus) = bus() else { return };
+    let home = tempfile::tempdir().unwrap();
+    bus.desktop().accessibility = true;
+    let keys = holding_watcher(home.path());
+    let (mut child, mut talk) = run_with(&bus, home.path(), Path::new(PROGRAM), &keys);
+    activate(&mut talk);
+    for _ in 0..3 {
+        hold(&mut talk);
+    }
+    drop(talk);
+    assert_eq!(code(&mut child), Some(0));
+    assert_eq!(switched(&bus), 0);
+    assert!(bus.desktop().accessibility);
+}
+
+/// Two profiles share the switch. The one that turns it on again holds it
+/// alone until the other one's next hold.
+#[test]
+fn two_profiles_share_the_switch_again_after_a_hold_each() {
+    let Some(bus) = bus() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let keys = holding_watcher(home.path());
+    let start = |app_id| run_as(&bus, home.path(), Path::new(PROGRAM), &keys, app_id);
+    let (mut a, mut ta) = start("test.App");
+    let (mut b, mut tb) = start("test.App-work");
+    activate(&mut ta);
+    activate(&mut tb);
+    bus.desktop().accessibility = false;
+    hold(&mut ta);
+    bus.until("on again", |d| d.accessibility);
+    let holders = || {
+        let leases = files(&home.path().join("state"));
+        let lease = leases.iter().find(|f| f.ends_with("is-enabled-lease.json"));
+        lease.map_or_else(String::new, |f| {
+            std::fs::read_to_string(f).unwrap_or_default()
+        })
+    };
+    let b_pid = format!("\"pid\":{},", b.id());
+    assert!(
+        !holders().contains(&b_pid),
+        "only the one that turned it on"
+    );
+    hold(&mut tb);
+    bus.until("the other one joins", |_| holders().contains(&b_pid));
+    drop(ta);
+    assert_eq!(code(&mut a), Some(0));
+    assert!(bus.desktop().accessibility, "the other one still needs it");
+    assert_eq!(switched(&bus), 2);
+    drop(tb);
+    assert_eq!(code(&mut b), Some(0));
+    assert!(!bus.desktop().accessibility);
 }
 
 #[test]

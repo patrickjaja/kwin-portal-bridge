@@ -56,7 +56,7 @@ use self::desk::{Desk, Job as DeskJob, Placement};
 use self::guard::Guard;
 use self::keys::{Eavesdrops, KeyMsg, Keys, Watcher, refuse_all};
 use self::layout::Chord;
-use self::lease::Lease;
+use self::lease::{Holds, Lease};
 use self::portal::{Access, Paster};
 use self::proto::{Caps, Event, FocusTarget, HudAction, Request, Setup, SwallowKey, WireRect};
 use self::swallow::{Kga, Swallow};
@@ -323,6 +323,7 @@ struct Worker {
     own_pid: u32,
     hud: HudMatch,
     target: Arc<AtomicU64>,
+    holds: Holds,
 }
 
 /// The clipboard connection. A compositor that is slow while the session starts
@@ -360,7 +361,7 @@ impl Worker {
         Ok(match req {
             Request::Probe => {
                 let target = self.target.load(Ordering::SeqCst);
-                probe::probe(&*self.windows, self.own_pid, &self.hud, target)?
+                probe::probe(&self.windows, self.own_pid, &self.hud, target, &self.holds)?
             }
             Request::Paste { hwnd } => match self.paste(hwnd, at)? {
                 None => json!({ "pasted": true }),
@@ -1404,11 +1405,13 @@ impl Active {
         // The accessibility switch, the key watcher and the clipboard start
         // side by side: the app waits for the answer.
         let want_lease = args.ax_lease;
+        let holds = Holds::default();
+        let served = holds.clone();
         let lease = std::thread::spawn(move || {
-            let lease = want_lease.then(Lease::take);
+            let lease = want_lease.then(|| Lease::take(served));
             (lease, probe::field_available())
         });
-        let (events, sink) = (out.clone(), tx.clone());
+        let (events, sink, begun) = (out.clone(), tx.clone(), holds.clone());
         let watcher = args.x11_bridge.clone().map(|path| {
             let sink = std::sync::Mutex::new((events, sink));
             Watcher::new(
@@ -1417,7 +1420,12 @@ impl Active {
                     let Ok(sink) = sink.lock() else { return };
                     match m {
                         // Straight out: a busy main loop must not delay a hold.
-                        KeyMsg::Event(v) => sink.0.raw(v),
+                        KeyMsg::Event(v) => {
+                            if v["ev"] == "hold" && v["down"] == true {
+                                begun.begin();
+                            }
+                            sink.0.raw(v);
+                        }
                         m => sink.1.send(Own::Key(m)),
                     }
                 }),
@@ -1470,6 +1478,7 @@ impl Active {
             own_pid: args.own_pid,
             hud: hud.clone(),
             target: target.clone(),
+            holds,
         };
         let (script, to) = (hud.clone(), listener.name.clone());
         let own_pid = args.own_pid;
@@ -1855,6 +1864,7 @@ mod tests {
                 title: "x".into(),
             },
             target: Arc::default(),
+            holds: Holds::default(),
         };
         let now = Instant::now();
         assert_eq!(w.paste(4, now).unwrap(), None);
@@ -1916,6 +1926,7 @@ mod tests {
                 title: "x".into(),
             },
             target: Arc::default(),
+            holds: Holds::default(),
         };
         assert_eq!(w.paste(4, Instant::now()).unwrap(), None);
         assert_eq!(*steps.lock().unwrap(), ["key", "ready", "lock", "press"]);
