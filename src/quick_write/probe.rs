@@ -303,6 +303,19 @@ pub fn focused_request(windows: &dyn Windows) -> Option<FocusRequest> {
     field_request(&windows.focused().ok()??, FIELD_BUDGET)
 }
 
+/// The last look before a paste, with the time it may take. An app that does not
+/// answer was judged by the probe before; nothing new is known then.
+const LAST_LOOK: Duration = Duration::from_millis(300);
+
+/// Does a password field of `win` have the keyboard right now? Only a positive
+/// answer counts.
+pub fn is_password(win: &Win) -> bool {
+    let Some(req) = field_request(win, LAST_LOOK) else {
+        return false;
+    };
+    matches!(cu_atspi::blocking::focused(&req), FocusOutcome::Focused(f) if f.password)
+}
+
 fn read_field(win: &Win, limit: Duration) -> Option<Box<FocusedElement>> {
     match cu_atspi::blocking::focused(&field_request(win, limit)?) {
         FocusOutcome::Focused(f) => Some(f),

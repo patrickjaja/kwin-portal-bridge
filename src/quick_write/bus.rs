@@ -14,7 +14,8 @@ use dbus::blocking::Connection;
 use dbus::channel::MatchingReceiver;
 use dbus::message::MatchRule;
 
-use super::proto::SwallowKey;
+use super::hold_keys::{self, Edge};
+use super::proto::{Role, SwallowKey};
 use super::swallow;
 use super::windows::ActiveMsg;
 use crate::abort_watch::{COMPONENT_IFACE, KGA_NAME, add_match, call, connect_bounded};
@@ -84,6 +85,8 @@ pub enum BusMsg {
     Mapped,
     ScriptError(String),
     Swallowed(SwallowKey, bool),
+    /// A hold key that kglobalaccel took for Quick write.
+    Hold(Role, Edge),
     /// KWin has a new owner: the script is gone.
     KWinRestarted,
     /// kglobalaccel came (`true`) or went: the key shortcuts are gone.
@@ -156,21 +159,32 @@ pub fn listen(app_id: &str, sink: Sink) -> Result<Listener> {
     );
 
     let component = swallow::component(app_id);
-    for (signal, down) in [
-        ("globalShortcutPressed", true),
-        ("globalShortcutReleased", false),
+    let holds = hold_keys::component(app_id);
+    for (signal, edge) in [
+        ("globalShortcutPressed", Edge::Down),
+        ("globalShortcutRepeated", Edge::Repeat),
+        ("globalShortcutReleased", Edge::Up),
     ] {
         let rule = MatchRule::new_signal(COMPONENT_IFACE, signal);
-        add_match(&conn, &format!("{},arg0='{component}'", rule.match_str())).map_err(boxed)?;
-        let (tx, component) = (sink.clone(), component.clone());
+        for c in [&component, &holds] {
+            add_match(&conn, &format!("{},arg0='{c}'", rule.match_str())).map_err(boxed)?;
+        }
+        let (tx, component, holds) = (sink.clone(), component.clone(), holds.clone());
         conn.start_receive(
             rule,
             Box::new(move |msg, _| {
-                if let Ok((c, action)) = msg.read2::<String, String>()
-                    && c == component
+                let Ok((c, action)) = msg.read2::<String, String>() else {
+                    return true;
+                };
+                if c == holds
+                    && let Some(role) = hold_keys::role_of(&action)
+                {
+                    tx(BusMsg::Hold(role, edge));
+                } else if c == component
+                    && edge != Edge::Repeat
                     && let Some(key) = swallow::key_of(&action)
                 {
-                    tx(BusMsg::Swallowed(key, down));
+                    tx(BusMsg::Swallowed(key, edge == Edge::Down));
                 }
                 true
             }),

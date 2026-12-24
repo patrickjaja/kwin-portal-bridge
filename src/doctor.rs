@@ -196,10 +196,12 @@ fn probe_wayland() -> Option<OverlayGlobals> {
 
 /// The bridge serves this session when it is KDE Plasma on Wayland.
 pub(crate) fn kde_wayland_session() -> bool {
-    let kde = crate::desktop_apps::current_desktops().contains("kde");
-    let wayland = std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value == "wayland")
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
-    kde && wayland
+    crate::desktop_apps::current_desktops().contains("kde") && wayland_session()
+}
+
+pub(crate) fn wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value == "wayland")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
 }
 
 fn env_or_null(name: &str) -> Value {

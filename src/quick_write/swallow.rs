@@ -5,7 +5,8 @@
 //! One component per app id, so that profiles do not disturb each other and a
 //! start can remove what a killed predecessor left.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -14,7 +15,8 @@ use dbus::blocking::Connection;
 use super::proto::SwallowKey;
 use crate::abort_watch::{
     COMPONENT_IFACE, KGA_IFACE, KGA_NAME, KGA_PATH, KeySeq, MATCH_EQUAL, MATCH_SHADOWS,
-    NO_AUTOLOADING, NO_SUCH_COMPONENT, SET_PRESENT, ShortcutInfo, call,
+    NO_AUTOLOADING, NO_SUCH_COMPONENT, SET_PRESENT, ShortcutInfo, Users, call, came_back,
+    component_is_active,
 };
 
 const FRIENDLY: &str = "Claude: Quick write";
@@ -94,10 +96,10 @@ fn is_seq(s: &KeySeq, code: i32) -> bool {
     matches!(s.0.split_first(), Some((q, rest)) if *q == code && rest.iter().all(|x| *x == 0))
 }
 
-/// Who else uses the key, as "component: action".
-fn owners(infos: &[ShortcutInfo], ours: &str) -> Vec<String> {
+/// Who uses the key, as "component: action".
+fn owners(infos: &[ShortcutInfo]) -> String {
     let mut out: Vec<String> = Vec::new();
-    for i in infos.iter().filter(|i| i.2 != ours) {
+    for i in infos {
         let name = |friendly: &str, unique: &str| {
             if friendly.is_empty() {
                 unique
@@ -111,7 +113,7 @@ fn owners(infos: &[ShortcutInfo], ours: &str) -> Vec<String> {
             out.push(who);
         }
     }
-    out
+    out.join("; ")
 }
 
 /// The app asks again every 10 s while a card is up. When it stops doing so it
@@ -140,6 +142,8 @@ pub struct Swallow<S: Shortcuts> {
     taken: BTreeSet<SwallowKey>,
     notes: Vec<String>,
     asked: BTreeSet<SwallowKey>,
+    /// A new hold key is being recorded: nothing is taken until that is over.
+    suspended: bool,
     /// When [`Self::set`] asked for keys last.
     renewed: Option<Instant>,
     /// Keys of ours that are pressed right now.
@@ -159,6 +163,7 @@ impl<S: Shortcuts> Swallow<S> {
             taken: BTreeSet::new(),
             notes: Vec::new(),
             asked: BTreeSet::new(),
+            suspended: false,
             renewed: None,
             down: BTreeSet::new(),
             retry_at: None,
@@ -238,8 +243,18 @@ impl<S: Shortcuts> Swallow<S> {
         Ok(self.notes.clone())
     }
 
+    /// Give the keys back until this is called with `false`.
+    pub fn suspend(&mut self, on: bool) -> Result<()> {
+        self.suspended = on;
+        self.apply()
+    }
+
     fn apply(&mut self) -> Result<()> {
-        let want = self.asked.clone();
+        let want = if self.suspended {
+            BTreeSet::new()
+        } else {
+            self.asked.clone()
+        };
         if self.done.as_ref() == Some(&want) {
             return Ok(());
         }
@@ -278,15 +293,35 @@ impl<S: Shortcuts> Swallow<S> {
     }
 }
 
-/// kglobalaccel, one component per app id.
+/// What came of [`Kga::register`].
+#[derive(Debug, PartialEq)]
+pub enum Taken {
+    Yes,
+    /// These global shortcuts use the key.
+    Owned(String),
+    No,
+}
+
+/// Actions of one component in kglobalaccel. One component per app id and
+/// purpose.
 pub struct Kga {
     conn: Connection,
     component: String,
+    /// By action of ours: entries of programs that did not use the key when it
+    /// was taken.
+    idle: RefCell<BTreeMap<String, Vec<ShortcutInfo>>>,
+    /// What was logged about them, once each.
+    told: RefCell<BTreeSet<String>>,
 }
 
 impl Kga {
     pub fn new(conn: Connection, component: String) -> Self {
-        Self { conn, component }
+        Self {
+            conn,
+            component,
+            idle: RefCell::default(),
+            told: RefCell::default(),
+        }
     }
 
     /// Is kglobalaccel there at all?
@@ -294,13 +329,10 @@ impl Kga {
         crate::abort_watch::kglobalaccel_owner(conn).is_ok()
     }
 
-    fn id(&self, k: SwallowKey) -> Vec<String> {
-        vec![
-            self.component.clone(),
-            action(k),
-            FRIENDLY.to_owned(),
-            label(k).to_owned(),
-        ]
+    fn id(&self, action: &str, label: &str) -> Vec<String> {
+        [self.component.as_str(), action, FRIENDLY, label]
+            .map(str::to_owned)
+            .to_vec()
     }
 
     fn kga(
@@ -312,14 +344,19 @@ impl Kga {
             .map_err(|e| anyhow!("kglobalaccel {member}: {}", e.message().unwrap_or("failed")))
     }
 
-    /// Global shortcuts of others that use this key.
-    fn users_of(&self, code: i32) -> Result<Vec<String>> {
-        let mut infos: Vec<ShortcutInfo> = Vec::new();
-        for kind in [MATCH_EQUAL, MATCH_SHADOWS] {
+    fn is_active(&self, component: &str) -> Result<bool> {
+        component_is_active(&self.conn, component)
+            .map_err(|e| anyhow!("kglobalaccel isActive: {e}"))
+    }
+
+    /// Global shortcuts of others that use this key, or did.
+    fn users_of(&self, code: i32) -> Result<Users> {
+        let ask = |kind: i32| -> Result<Vec<ShortcutInfo>> {
             let reply = self.kga("globalShortcutsByKey", |m| m.append2(seq(code), (kind,)))?;
-            infos.extend(reply.read1::<Vec<ShortcutInfo>>()?);
-        }
-        Ok(owners(&infos, &self.component))
+            Ok(reply.read1()?)
+        };
+        let (equal, sequences) = (ask(MATCH_EQUAL)?, ask(MATCH_SHADOWS)?);
+        Users::sort(equal, sequences, &self.component, |c| self.is_active(c))
     }
 
     fn component_call(&self, member: &str) -> Result<Option<dbus::Message>> {
@@ -356,56 +393,69 @@ impl Kga {
     }
 }
 
-impl Shortcuts for Kga {
-    fn take(&self, k: SwallowKey) -> Result<Option<String>> {
-        let other = self.users_of(qt_key(k))?;
-        if !other.is_empty() {
-            return Ok(Some(format!(
-                "{} is already used by a global shortcut ({}), so Quick write cannot use it.",
-                label(k),
-                other.join("; ")
-            )));
+impl Kga {
+    /// Take the key `code` for an action, and those of `more` that nobody has.
+    pub fn register(&self, action: &str, label: &str, code: i32, more: &[i32]) -> Result<Taken> {
+        let users = self.users_of(code)?;
+        if !users.live.is_empty() {
+            return Ok(Taken::Owned(owners(&users.live)));
         }
-        let mut seqs = vec![seq(qt_key(k))];
-        for code in with_hold_keys(k) {
+        let mut seqs = vec![seq(code)];
+        for code in more {
             // One that the user already has stays the user's.
-            if self.users_of(code)?.is_empty() {
-                seqs.push(seq(code));
+            if self.users_of(*code)?.live.is_empty() {
+                seqs.push(seq(*code));
             }
         }
-        self.kga("doRegister", |m| m.append1(self.id(k)))?;
+        let id = self.id(action, label);
+        self.kga("doRegister", |m| m.append1(id.clone()))?;
         let reply = self.kga("setShortcutKeys", |m| {
-            m.append3(self.id(k), seqs, SET_PRESENT | NO_AUTOLOADING)
+            m.append3(id, seqs, SET_PRESENT | NO_AUTOLOADING)
         })?;
         let active = reply.read1::<Vec<KeySeq>>()?;
-        if !active.iter().any(|s| is_seq(s, qt_key(k))) {
-            self.release(k)?;
-            return Ok(Some(format!(
-                "KDE did not give {} to Quick write.",
-                label(k)
-            )));
+        if !active.iter().any(|s| is_seq(s, code)) {
+            self.drop_action(action, label)?;
+            // Before Plasma 6.7 an idle entry blocks the key as well.
+            return Ok(match users.idle.as_slice() {
+                [] => Taken::No,
+                idle => Taken::Owned(owners(idle)),
+            });
         }
-        Ok(None)
+        if !users.idle.is_empty() {
+            let note = format!(
+                "{label}: also listed for {}, which does not use the key now: taken",
+                owners(&users.idle)
+            );
+            if self.told.borrow_mut().insert(note.clone()) {
+                super::log(note);
+            }
+        }
+        self.idle.borrow_mut().insert(action.to_owned(), users.idle);
+        Ok(Taken::Yes)
     }
 
-    fn release(&self, k: SwallowKey) -> Result<()> {
-        self.kga("setInactive", |m| m.append1(self.id(k)))?;
-        self.kga("unregister", |m| {
-            m.append2(self.component.as_str(), action(k))
-        })?;
+    /// Who came back for a key that was taken while they did not use it. KDE
+    /// gives it to them, the older entry.
+    pub fn overtaken(&self, action: &str) -> Result<Option<String>> {
+        let idle = self.idle.borrow();
+        let Some(idle) = idle.get(action) else {
+            return Ok(None);
+        };
+        let back = came_back(idle, |c| self.is_active(c))?;
+        Ok((!back.is_empty()).then(|| owners(&back)))
+    }
+
+    pub fn drop_action(&self, action: &str, label: &str) -> Result<()> {
+        self.kga("setInactive", |m| m.append1(self.id(action, label)))?;
+        self.kga("unregister", |m| m.append2(self.component.as_str(), action))?;
         Ok(())
     }
 
-    fn remove_all(&self) -> Result<()> {
+    /// Remove everything of the component, and check that it is gone.
+    pub fn clear(&self) -> Result<()> {
         for name in self.names()? {
-            let id = vec![
-                self.component.clone(),
-                name,
-                FRIENDLY.to_owned(),
-                String::new(),
-            ];
             // Frees the key at once.
-            self.kga("setInactive", |m| m.append1(id))?;
+            self.kga("setInactive", |m| m.append1(self.id(&name, "")))?;
         }
         // Drops inactive actions, then the empty component, also on disk.
         self.component_call("cleanUp")?;
@@ -419,6 +469,28 @@ impl Shortcuts for Kga {
             bail!("still registered: {}", left.join(", "));
         }
         Ok(())
+    }
+}
+
+impl Shortcuts for Kga {
+    fn take(&self, k: SwallowKey) -> Result<Option<String>> {
+        let name = label(k);
+        let taken = self.register(&action(k), name, qt_key(k), &with_hold_keys(k))?;
+        Ok(match taken {
+            Taken::Yes => None,
+            Taken::Owned(by) => Some(format!(
+                "{name} is already used by a global shortcut ({by}), so Quick write cannot use it."
+            )),
+            Taken::No => Some(format!("KDE did not give {name} to Quick write.")),
+        })
+    }
+
+    fn release(&self, k: SwallowKey) -> Result<()> {
+        self.drop_action(&action(k), label(k))
+    }
+
+    fn remove_all(&self) -> Result<()> {
+        self.clear()
     }
 }
 
@@ -450,21 +522,18 @@ mod tests {
                 "Do".into(),
                 component.into(),
                 friendly.into(),
-                String::new(),
+                "default".into(),
                 String::new(),
                 Vec::new(),
                 Vec::new(),
             )
         };
         let ours = component("com.anthropic.Claude");
-        assert!(owners(&[info(&ours, FRIENDLY)], &ours).is_empty());
-        assert_eq!(
-            owners(
-                &[info("claude-cu-abort", "Claude: stop Computer Use")],
-                &ours
-            ),
-            ["Claude: stop Computer Use: Do"]
-        );
+        let abort = info("claude-cu-abort", "Claude: stop Computer Use");
+        let infos = vec![info(&ours, FRIENDLY), abort.clone(), abort];
+        let users = Users::sort(infos, vec![], &ours, |_| anyhow::Ok(true)).unwrap();
+        assert_eq!(owners(&users.live), "Claude: stop Computer Use: Do");
+        assert!(users.idle.is_empty());
     }
 
     /// A kglobalaccel that can refuse to answer.
@@ -586,6 +655,19 @@ mod tests {
         kga.down.set(false);
         s.retry();
         assert!(kga.registered.borrow().is_empty());
+    }
+
+    #[test]
+    fn lent_keys_come_back_as_asked_for_by_then() {
+        let kga = Fake::default();
+        let mut s = Swallow::new(&kga);
+        s.set(&[Escape, Return]).unwrap();
+        s.suspend(true).unwrap();
+        assert!(kga.registered.borrow().is_empty());
+        s.set(&[Escape, Tab]).unwrap();
+        assert!(kga.registered.borrow().is_empty(), "still lent");
+        s.suspend(false).unwrap();
+        assert_eq!(*kga.registered.borrow(), BTreeSet::from([Escape, Tab]));
     }
 
     #[test]

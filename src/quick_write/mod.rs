@@ -7,6 +7,8 @@
 //! - main: key assignment, key swallowing, capabilities; never waits for KWin
 //!   longer than the app waits for an answer;
 //! - windows ([`desk`]): focus and the place of the card;
+//! - holds ([`hold_keys`]): makes one stream of `hold` and `stray` of the key
+//!   watcher and of the keys that KDE takes for Quick write;
 //! - session and system bus ([`bus`]), the key watcher ([`keys`]), the portal
 //!   session ([`portal`]), stdin, stdout, signals: one each;
 //! - worker: requests that wait for other programs (probe, paste, clipboard,
@@ -25,13 +27,17 @@ mod clipboard;
 mod conn;
 mod desk;
 pub mod guard;
+// A copy of wlroots-bridge's module, whole: this bridge uses a part of it.
+#[allow(dead_code)]
+mod hold;
+mod hold_keys;
 mod keys;
 mod layout;
 mod lease;
 mod passive;
 mod portal;
 mod probe;
-// The protocol types all bridges share; holds are made by x11-bridge here.
+// The protocol types all bridges share.
 #[allow(dead_code)]
 pub mod proto;
 mod swallow;
@@ -54,11 +60,14 @@ use self::bus::{BusMsg, Lock};
 use self::clipboard::Clipboard;
 use self::desk::{Desk, Job as DeskJob, Placement};
 use self::guard::Guard;
+use self::hold_keys::{HoldShortcuts, HoldTx, Holds, In};
 use self::keys::{Eavesdrops, KeyMsg, Keys, Watcher, refuse_all};
 use self::layout::Chord;
-use self::lease::{Holds, Lease};
+use self::lease::{Holds as HeldLease, Lease};
 use self::portal::{Access, Paster};
-use self::proto::{Caps, Event, FocusTarget, HudAction, Request, Setup, SwallowKey, WireRect};
+use self::proto::{
+    Caps, Event, FocusTarget, HoldKeys, HudAction, Request, Setup, SwallowKey, WireRect,
+};
 use self::swallow::{Kga, Swallow};
 use self::windows::{HudMatch, KWinWindows, Windows};
 use crate::abort_watch::connect_bounded;
@@ -136,9 +145,15 @@ const PASTE_MAX_AGE: Duration = Duration::from_millis(2500);
 /// How old a paste may get while a lost portal session is opened again; the
 /// rest is for the checks and the keys.
 const PASTE_WAIT: Duration = Duration::from_millis(1900);
+/// An app that took longer to tell about its field: everything else is looked at
+/// again before the keys.
+const FIELD_SLOW: Duration = Duration::from_millis(100);
 /// How long `setup-run` waits for the user's answer to the permission dialog;
 /// the app waits 120 s.
 const DIALOG_WAIT: Duration = Duration::from_secs(110);
+/// How long the keys stay free for a recording (`pause-keys`) when nobody says
+/// that it is over.
+const PAUSE_AGE: Duration = Duration::from_secs(60);
 
 enum Msg {
     Line(String, Instant),
@@ -320,10 +335,12 @@ struct Worker {
     ready: Box<dyn Fn(Instant) -> Result<()> + Send>,
     /// Asked at the moment of the paste, not remembered from a message.
     lock: Box<dyn Fn() -> Lock + Send>,
+    /// Does a password field of this window have the keyboard?
+    secret: Box<dyn Fn(&windows::Win) -> bool + Send>,
     own_pid: u32,
     hud: HudMatch,
     target: Arc<AtomicU64>,
-    holds: Holds,
+    holds: HeldLease,
 }
 
 /// The clipboard connection. A compositor that is slow while the session starts
@@ -407,7 +424,10 @@ impl Worker {
     }
 
     /// Press the paste keys if `hwnd` has the keyboard. The checks come last, right
-    /// before the keys. `Some`: why nothing was pressed.
+    /// before the keys, and the field last: the user can have moved on to a
+    /// password field of the same window. An app that is slow to tell is asked once
+    /// more; what happens while it is slow again is missed. `Some`: why nothing was
+    /// pressed.
     fn paste(&self, hwnd: u64, at: Instant) -> Result<Option<String>> {
         let chord = match (self.keys)() {
             Ok(v) => v,
@@ -416,17 +436,32 @@ impl Worker {
         if let Err(e) = (self.ready)(at + PASTE_WAIT) {
             return Ok(Some(format!("{e:#}")));
         }
-        let there = self.windows.focused()?.is_some_and(|w| w.id == hwnd);
-        let lock = (self.lock)();
-        let no = if !there {
-            "another window has the keyboard"
-        } else if lock == Lock::Locked {
-            "the screen is locked"
-        } else if lock == Lock::Unknown {
-            "nobody says whether the screen is locked"
-        } else if at.elapsed() > PASTE_MAX_AGE {
-            "the request is too old"
-        } else {
+        let mut looks = 2;
+        let no = loop {
+            let win = self.windows.focused()?.filter(|w| w.id == hwnd);
+            let lock = (self.lock)();
+            let Some(win) = win else {
+                break "another window has the keyboard";
+            };
+            match lock {
+                Lock::Locked => break "the screen is locked",
+                Lock::Unknown => break "nobody says whether the screen is locked",
+                Lock::Unlocked => {}
+            }
+            if at.elapsed() > PASTE_MAX_AGE {
+                break "the request is too old";
+            }
+            if looks > 0 {
+                looks -= 1;
+                let asked = Instant::now();
+                if (self.secret)(&win) {
+                    break "a password field has the keyboard";
+                }
+                if asked.elapsed() > FIELD_SLOW {
+                    // Everything can have changed meanwhile.
+                    continue;
+                }
+            }
             (self.paste)(chord, at + PASTE_MAX_AGE)?;
             return Ok(None);
         };
@@ -484,6 +519,12 @@ struct Facts {
     /// Somebody says whether the screen is locked; without that no key is
     /// pressed for a paste.
     lock: bool,
+    /// A key that KDE takes for Quick write serves a role.
+    taken: bool,
+    /// A role has a modifier for its key, or no keys were named yet.
+    wants_modifier: bool,
+    /// See [`letter_ends_a_hold`].
+    letter_ends: bool,
     access: Access,
 }
 
@@ -599,10 +640,27 @@ fn install_xwayland() -> Setup {
 }
 
 fn caps(f: &Facts) -> Caps {
-    let keys = f.eavesdrops != Eavesdrops::None && f.display && f.watcher_problem.is_none();
+    let modifiers = f.eavesdrops != Eavesdrops::None && f.display && f.watcher_problem.is_none();
+    let keys = modifiers || f.taken;
+    let mut classes = Vec::new();
+    if modifiers {
+        classes.extend(["right-modifier", "left-modifier", "modifier-pair"].map(|c| (c, "shared")));
+    }
+    if f.swallow {
+        classes.push(("function", "taken"));
+    }
     let mut notes: Vec<&str> = Vec::new();
     let mut setup: Vec<Setup> = Vec::new();
-    if f.eavesdrops == Eavesdrops::None {
+    if f.taken && f.letter_ends {
+        notes.push("Typing a letter while you hold a function key ends Quick write there instead of cancelling it.");
+    }
+    if f.taken {
+        // KWin reports neither the key nor its release there (see `hold_keys`).
+        notes.push("While a virtual machine or remote desktop window has the keyboard, a held function key may count as released.");
+    }
+    if !f.wants_modifier {
+        // Nothing that the watcher could or could not see matters.
+    } else if f.eavesdrops == Eavesdrops::None {
         setup.push(step(
             STEP_FORWARD,
             "keys",
@@ -658,13 +716,14 @@ fn caps(f: &Facts) -> Caps {
     notes.push("The Quick write bar is not visible above a fullscreen window.");
     Caps {
         keys: if keys { "modifier" } else { "none" },
-        stray: keys && f.eavesdrops != Eavesdrops::Modifiers,
+        stray: f.taken || modifiers && f.eavesdrops != Eavesdrops::Modifiers,
         swallow: f.swallow,
         clipboard: f.clipboard,
         hud: "managed",
         hud_over_fullscreen: false,
         window: true,
         field: f.field,
+        hold_keys: HoldKeys::new(&classes),
         notes: notes.into_iter().map(str::to_owned).collect(),
         setup,
         paste: if f.lock || f.access != Access::Ready {
@@ -686,8 +745,14 @@ struct App {
     windows: Arc<KWinWindows>,
     swallow: Swallow<Kga>,
     watcher: Option<Watcher>,
-    /// The last `set-keys`.
+    /// The hold keys that KDE takes for Quick write.
+    shortcuts: HoldShortcuts<Kga>,
+    holds: Holds,
+    /// A new hold key is being recorded, at most until then.
+    paused: Option<Instant>,
+    /// The last `set-keys`, and what the app knows became of it.
     keys: Option<Keys>,
+    told: Value,
     paster: Paster,
     out: Out,
     /// For the threads of `setup-run`.
@@ -723,21 +788,94 @@ impl App {
 
     // ------------------------------------------------------------- keys
 
+    /// The `set-keys` request.
     fn set_keys(&mut self, keys: Keys) -> Value {
-        self.keys = Some(keys.clone());
+        self.keys = Some(keys);
+        self.end_pause();
+        self.apply_keys()
+    }
+
+    /// Take the keys that were asked for last, also those that were refused
+    /// then. The `set-keys` answer.
+    fn apply_keys(&mut self) -> Value {
         arm_keys(self.watcher.as_ref(), START_WAIT);
-        let refused = |why: &str| refuse_all(&keys, why);
-        let Some(w) = &self.watcher else {
-            return refused("no key watcher was given");
+        if let Some(keys) = &self.keys {
+            let (taken, watched) = hold_keys::split(&hold_keys::read(keys.roles()));
+            self.shortcuts.set(taken);
+            if let Some(w) = &self.watcher {
+                // Also remembered, for the moment the keys work again.
+                w.set_keys(keys.only(|r| watched.contains_key(&r)));
+            }
+        }
+        self.tell_holds();
+        self.told = self.keys_now();
+        self.told.clone()
+    }
+
+    /// The `set-keys` answer as of now: what works, not what was asked for.
+    fn keys_now(&self) -> Value {
+        let Some(keys) = &self.keys else {
+            return json!({"bound": [], "refused": {}});
         };
-        // Also remembered, for the moment the keys work again.
-        let answer = w.set_keys(keys.clone());
-        if Eavesdrops::current() == Eavesdrops::None {
-            refused("KDE is set to never pass keys to X11 apps")
-        } else if !has_display() {
-            refused("this session has no XWayland")
-        } else {
-            answer
+        let mut report = hold_keys::read(keys.roles());
+        let (_, watched) = hold_keys::split(&report);
+        for (role, why) in self.shortcuts.refusals() {
+            report.insert(role, Err(why));
+        }
+        let keys = keys.only(|r| watched.contains_key(&r));
+        let answer = match &self.watcher {
+            None => refuse_all(&keys, "no key watcher was given"),
+            Some(_) if Eavesdrops::current() == Eavesdrops::None => {
+                refuse_all(&keys, "KDE is set to never pass keys to X11 apps")
+            }
+            Some(_) if !has_display() => refuse_all(&keys, "this session has no XWayland"),
+            Some(w) => w.current(&keys),
+        };
+        for role in watched.into_keys() {
+            if let Some(why) = answer["refused"][role.as_str()].as_str() {
+                report.insert(role, Err(why.to_owned().into()));
+            }
+        }
+        hold_keys::answer(&report)
+    }
+
+    /// The keys that KDE takes can have changed.
+    fn tell_holds(&self) {
+        self.holds.tx().send(In::Roles(self.shortcuts.serves()));
+    }
+
+    /// `pause-keys`: while a new key is recorded the app has to see every key,
+    /// and none may start a dictation.
+    fn pause_keys(&mut self, on: bool) -> Result<Value> {
+        if !on {
+            self.end_pause();
+            return Ok(proto::empty());
+        }
+        self.paused = Some(Instant::now() + PAUSE_AGE);
+        if let Some(w) = &self.watcher {
+            w.lend(true);
+        }
+        // What fails here is tried again with every tick.
+        let holds = self.shortcuts.suspend(true);
+        self.holds.tx().send(In::Reset);
+        let swallow = self.swallow.suspend(true);
+        self.release_swallowed();
+        holds.and(swallow)?;
+        Ok(proto::empty())
+    }
+
+    /// Everything as it was asked for.
+    fn end_pause(&mut self) {
+        if self.paused.take().is_none() {
+            return;
+        }
+        let taken = self.shortcuts.suspend(false);
+        if let Err(e) = taken.and(self.swallow.suspend(false)) {
+            log(format!("the keys after a recording: {e:#}"));
+        }
+        self.tell_holds();
+        if let Some(w) = &self.watcher {
+            w.lend(false);
         }
     }
 
@@ -750,16 +888,25 @@ impl App {
             lease: self.lease,
             swallow: self.has_kga,
             lock: self.lock.load(Ordering::SeqCst),
+            taken: !self.shortcuts.serves().0.is_empty(),
+            wants_modifier: self.keys.as_ref().is_none_or(Keys::want_modifier),
             ..key_facts(self.watcher.as_ref(), self.paster.access())
         }
     }
 
+    /// Tell the app what changed without a request: the capabilities, and with
+    /// them a key that was refused or came back since the last answer.
     fn update_caps(&mut self) {
-        let now = caps(&self.facts(self.caps.field));
-        if self.caps != now {
-            self.out.event(&Event::Caps(now.clone()));
-            self.caps = now;
+        let (now, keys) = (caps(&self.facts(self.caps.field)), self.keys_now());
+        if self.caps == now && self.told == keys {
+            return;
         }
+        let mut event = Event::Caps(now.clone()).to_value();
+        if self.keys.is_some() {
+            event["keys"] = keys.clone();
+        }
+        self.out.raw(event);
+        (self.caps, self.told) = (now, keys);
     }
 
     /// `recheck`: also try again what failed.
@@ -772,13 +919,8 @@ impl App {
     fn look_again(&mut self) -> Value {
         look_at_lock(&self.lock);
         self.has_kga = Kga::is_available(&self.conn);
-        let keys = match self.keys.clone() {
-            Some(k) => self.set_keys(k),
-            None => {
-                arm_keys(self.watcher.as_ref(), START_WAIT);
-                json!({"bound": [], "refused": {}})
-            }
-        };
+        // A recording goes on: only the app knows when it is over.
+        let keys = self.apply_keys();
         self.caps = caps(&self.facts(probe::field_available()));
         json!({ "caps": self.caps, "keys": keys })
     }
@@ -878,6 +1020,8 @@ impl App {
                 }
             }
             BusMsg::ScriptError(e) => log(format!("KWin script: {e}")),
+            // They go straight to the arbiter.
+            BusMsg::Hold(..) => {}
             BusMsg::Swallowed(key, down) => {
                 if self.swallow.edge(key, down) {
                     self.out.event(&Event::Swallowed { key, down });
@@ -885,7 +1029,10 @@ impl App {
             }
             BusMsg::Locked(locked) => {
                 if let Some(w) = &self.watcher {
-                    w.pause(locked);
+                    w.lock(locked);
+                }
+                if locked {
+                    self.holds.tx().send(In::Reset);
                 }
                 self.out.event(&Event::Locked { locked });
             }
@@ -895,7 +1042,15 @@ impl App {
             BusMsg::Keys(there) => {
                 self.has_kga = there;
                 self.swallow.forget();
+                self.shortcuts.forget();
+                self.holds.tx().send(In::Lost);
                 self.release_swallowed();
+                if there {
+                    // Else with the next tick.
+                    self.swallow.retry();
+                    self.shortcuts.retry();
+                    self.tell_holds();
+                }
                 self.update_caps();
             }
             BusMsg::Lost => return Some(Exit::Failed("the session bus is gone".into())),
@@ -984,11 +1139,17 @@ impl App {
                 talk,
                 card,
                 dictate,
-            } => Ok(self.set_keys(Keys {
-                talk,
-                card,
-                dictate,
-            })),
+            } => {
+                let answer = self.set_keys(Keys {
+                    talk,
+                    card,
+                    dictate,
+                });
+                // Whether there is a key at all can depend on which it is.
+                self.update_caps();
+                Ok(answer)
+            }
+            Request::PauseKeys { on } => self.pause_keys(on),
             Request::Recheck => Ok(self.recheck()),
             Request::SetupRun { step } => {
                 // Without `step` the request's own id names it.
@@ -1037,6 +1198,7 @@ impl App {
         let mut inbox = Inbox::new(early, rx);
         // What a killed predecessor left.
         self.swallow.retry();
+        self.shortcuts.retry();
         let mut next_tick = Instant::now() + TICK;
         let mut eavesdrops = Eavesdrops::current();
         loop {
@@ -1054,7 +1216,10 @@ impl App {
                 }
                 Ok(Msg::Own(_, Own::Key(KeyMsg::Error(e)))) => self.problem(e),
                 // Holds go out from the watcher's own thread.
-                Ok(Msg::Own(_, Own::Key(KeyMsg::Changed | KeyMsg::Event(_)) | Own::Access)) => {
+                Ok(Msg::Own(
+                    _,
+                    Own::Key(KeyMsg::Changed | KeyMsg::Other | KeyMsg::Event(_)) | Own::Access,
+                )) => {
                     self.update_caps();
                     self.settle_access();
                 }
@@ -1075,7 +1240,14 @@ impl App {
                     return Exit::Asked;
                 }
                 self.settle_access();
-                self.swallow.retry();
+                // It comes back with `BusMsg::Keys`.
+                if self.has_kga {
+                    self.swallow.retry();
+                    self.shortcuts.retry();
+                }
+                if self.paused.is_some_and(|t| now >= t) {
+                    self.end_pause();
+                }
                 if self.swallow.expire(now) {
                     self.release_swallowed();
                     self.problem("the app stopped asking for its keys: they are free again");
@@ -1088,8 +1260,11 @@ impl App {
                 if setting != eavesdrops {
                     eavesdrops = setting;
                     arm_keys(self.watcher.as_ref(), START_WAIT);
-                    self.update_caps();
                 }
+                // Whatever the retries, the end of a pause or a slow helper
+                // changed.
+                self.tell_holds();
+                self.update_caps();
             }
         }
     }
@@ -1106,9 +1281,11 @@ impl App {
         if let Some(w) = &self.watcher {
             w.stop();
         }
+        self.holds.stop();
         if let Err(e) = self.swallow.set(&[]) {
             log(format!("removing the key shortcuts: {e:#}"));
         }
+        self.shortcuts.set(Default::default());
         // Before the unload: that thread loads the script when it is missing.
         if !self.desk.stop() {
             log("a question to KWin is still open");
@@ -1193,6 +1370,9 @@ fn key_facts(watcher: Option<&Watcher>, access: Access) -> Facts {
         lease: false,
         swallow: false,
         lock: true,
+        taken: false,
+        wants_modifier: true,
+        letter_ends: letter_ends_a_hold(),
         access,
     }
 }
@@ -1202,23 +1382,38 @@ fn key_facts(watcher: Option<&Watcher>, access: Access) -> Facts {
 /// Plasma version this bridge is made for.
 const MIN_PLASMA: (u32, u32) = (6, 6);
 
-/// `kwin 6.7.2` -> `(6, 7)`.
-fn parse_version(text: &str) -> Option<(u32, u32)> {
+/// From here on the end of a held global shortcut is the release of its own key.
+/// Before, it is the release of any key.
+const OWN_RELEASE: (u32, u32, u32) = (6, 8, 4);
+
+/// `kwin 6.7.2` -> `(6, 7, 2)`.
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let version = text.split_whitespace().last()?;
-    let mut parts = version.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    let mut parts = version.split('.').map(|p| p.parse().ok());
+    let (major, minor) = (parts.next()??, parts.next()??);
+    Some((major, minor, parts.next().flatten().unwrap_or(0)))
 }
 
-fn plasma_version() -> Option<(u32, u32)> {
-    with_deadline(Duration::from_millis(1000), || {
-        let out = std::process::Command::new("kwin_wayland")
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        parse_version(&String::from_utf8_lossy(&out.stdout))
+/// Asked for once: it is another program that has to start.
+fn plasma_version() -> Option<(u32, u32, u32)> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32, u32)>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        with_deadline(Duration::from_millis(1000), || {
+            let out = std::process::Command::new("kwin_wayland")
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            parse_version(&String::from_utf8_lossy(&out.stdout))
+        })
     })
+}
+
+/// Does a letter that is typed while a taken key is held end the hold, as if
+/// the key had come up? An unknown version: say so.
+fn letter_ends_a_hold() -> bool {
+    plasma_version().is_none_or(|v| v < OWN_RELEASE)
 }
 
 /// Why this desktop cannot be served, in a sentence for users.
@@ -1230,7 +1425,8 @@ fn unsupported() -> Option<String> {
         return Some("Quick write needs XWayland, which this session does not have.".into());
     }
     // An unknown version is tried.
-    plasma_version().filter(|v| *v < MIN_PLASMA).map(|(a, b)| {
+    let old = plasma_version().filter(|(a, b, _)| (*a, *b) < MIN_PLASMA);
+    old.map(|(a, b, _)| {
         let (min_a, min_b) = MIN_PLASMA;
         format!("Quick write needs KDE Plasma {min_a}.{min_b} or newer, this is {a}.{b}.")
     })
@@ -1274,18 +1470,24 @@ fn connect() -> Result<Connection> {
 fn start_desktop(
     args: &QuickWriteArgs,
     hud: &HudMatch,
-    tx: &OwnTx,
+    (tx, holds): (&OwnTx, HoldTx),
     rx: &Receiver<Msg>,
     early: &mut Vec<Msg>,
 ) -> Result<(Connection, bus::Listener)> {
     let conn = connect()?;
-    let sink = std::sync::Mutex::new(tx.clone());
+    let sink = std::sync::Mutex::new((tx.clone(), holds));
     let listener = bus::listen(
         &args.app_id,
         Arc::new(move |m| {
-            if let Ok(tx) = sink.lock() {
-                tx.send(Own::Bus(m));
+            let Ok(sink) = sink.lock() else { return };
+            match m {
+                // Straight on: a busy main loop must not delay a hold.
+                BusMsg::Hold(role, edge) => return sink.1.send(In::Key(role, edge)),
+                BusMsg::Swallowed(_, true) => sink.1.send(In::Shortcut),
+                BusMsg::Active(ref a) if !a.hud => sink.1.send(In::Focus),
+                _ => {}
             }
+            sink.0.send(Own::Bus(m));
         }),
     )?;
     windows::load_script(&conn, hud, args.own_pid, &listener.name)?;
@@ -1401,36 +1603,42 @@ impl Active {
         guard: &mut Option<Guard>,
         early: &mut Vec<Msg>,
     ) -> Result<(App, Option<Lease>, bus::Listener)> {
-        let (conn, listener) = start_desktop(args, hud, &tx, rx, early)?;
+        let lease_holds = HeldLease::default();
+        let (events, begun) = (out.clone(), lease_holds.clone());
+        let own_release = !letter_ends_a_hold();
+        let holds = Holds::start(own_release, hold_keys::look, move |v| {
+            if v["ev"] == "hold" && v["down"] == true {
+                begun.begin();
+            }
+            events.raw(v);
+        })?;
+        let (conn, listener) = start_desktop(args, hud, (&tx, holds.tx()), rx, early)?;
         // The accessibility switch, the key watcher and the clipboard start
         // side by side: the app waits for the answer.
         let want_lease = args.ax_lease;
-        let holds = Holds::default();
-        let served = holds.clone();
+        let served = lease_holds.clone();
         let lease = std::thread::spawn(move || {
             let lease = want_lease.then(|| Lease::take(served));
             (lease, probe::field_available())
         });
-        let (events, sink, begun) = (out.clone(), tx.clone(), holds.clone());
+        let sink = (holds.tx(), tx.clone());
         let watcher = args.x11_bridge.clone().map(|path| {
-            let sink = std::sync::Mutex::new((events, sink));
+            let sink = std::sync::Mutex::new(sink);
             Watcher::new(
                 path,
                 Arc::new(move |m| {
                     let Ok(sink) = sink.lock() else { return };
                     match m {
-                        // Straight out: a busy main loop must not delay a hold.
-                        KeyMsg::Event(v) => {
-                            if v["ev"] == "hold" && v["down"] == true {
-                                begun.begin();
-                            }
-                            sink.0.raw(v);
-                        }
+                        KeyMsg::Event(v) => sink.0.send(In::Watcher(v)),
+                        KeyMsg::Other => sink.0.send(In::Other),
                         m => sink.1.send(Own::Key(m)),
                     }
                 }),
             )
         });
+        if let Some(w) = &watcher {
+            holds.tx().send(In::Link(Box::new(w.taken())));
+        }
         let clipboard = ClipSlot::default();
         let slot = clipboard.clone();
         let clip = std::thread::spawn(move || {
@@ -1475,10 +1683,11 @@ impl Active {
                     lock
                 })
             },
+            secret: Box::new(probe::is_password),
             own_pid: args.own_pid,
             hud: hud.clone(),
             target: target.clone(),
-            holds,
+            holds: lease_holds,
         };
         let (script, to) = (hud.clone(), listener.name.clone());
         let own_pid = args.own_pid;
@@ -1498,6 +1707,7 @@ impl Active {
             }),
         };
         let swallow = Swallow::new(Kga::new(connect()?, swallow::component(&args.app_id)));
+        let shortcuts = Kga::new(connect()?, hold_keys::component(&args.app_id));
         let worker = start_worker(worker, out.clone())?;
         let desk = desk.start()?;
         let app = App {
@@ -1505,7 +1715,11 @@ impl Active {
             windows,
             swallow,
             watcher,
+            shortcuts: HoldShortcuts::new(shortcuts),
+            holds,
+            paused: None,
             keys: None,
+            told: json!({"bound": [], "refused": {}}),
             paster,
             tx,
             worker,
@@ -1666,6 +1880,9 @@ pub fn doctor(kwin: bool, kga: bool, clipboard: bool, field: bool) -> Value {
         lease: false,
         swallow: kga,
         lock: true,
+        taken: false,
+        wants_modifier: true,
+        letter_ends: letter_ends_a_hold(),
         access: Access::Unknown,
     });
     let mut out = json!({
@@ -1678,6 +1895,7 @@ pub fn doctor(kwin: bool, kga: bool, clipboard: bool, field: bool) -> Value {
         "clipboard": available && c.clipboard,
         "hud": if available { c.hud } else { "none" },
         "hudOverFullscreen": available && c.hud_over_fullscreen,
+        "holdKeys": if available { c.hold_keys } else { HoldKeys::new(&[]) },
         "notes": if available { c.notes } else { Vec::new() },
     });
     if out["desktop"] == "kde" {
@@ -1701,6 +1919,9 @@ mod tests {
             lease: false,
             swallow: true,
             lock: true,
+            taken: false,
+            wants_modifier: true,
+            letter_ends: false,
             access: Access::Ready,
         }
     }
@@ -1765,6 +1986,27 @@ mod tests {
             ..facts()
         });
         assert_eq!((bare.keys, bare.setup.len()), ("none", 1));
+        let classes = |c: &Caps| c.hold_keys.classes.clone();
+        assert_eq!(classes(&c).len(), 4);
+        assert_eq!(classes(&c)["left-modifier"], "shared");
+        assert_eq!(classes(&none), [("function", "taken")].into());
+        // A function key needs nothing that the setting would change.
+        let function = caps(&Facts {
+            eavesdrops: Eavesdrops::None,
+            taken: true,
+            wants_modifier: false,
+            letter_ends: true,
+            ..facts()
+        });
+        assert_eq!((function.keys, function.setup.len()), ("modifier", 0));
+        assert!(function.notes[0].contains("letter"), "{:?}", function.notes);
+        // One of each kind: the other role still needs it.
+        let mixed = caps(&Facts {
+            eavesdrops: Eavesdrops::None,
+            taken: true,
+            ..facts()
+        });
+        assert_eq!((mixed.keys, mixed.setup.len()), ("modifier", 1));
         let lease = caps(&Facts {
             lease: true,
             ..facts()
@@ -1858,13 +2100,14 @@ mod tests {
             }),
             ready: Box::new(|_| Ok(())),
             lock: Box::new(move || *now_locked.lock().unwrap()),
+            secret: Box::new(|_| false),
             own_pid: 1,
             hud: HudMatch {
                 app_id: String::new(),
                 title: "x".into(),
             },
             target: Arc::default(),
-            holds: Holds::default(),
+            holds: HeldLease::default(),
         };
         let now = Instant::now();
         assert_eq!(w.paste(4, now).unwrap(), None);
@@ -1885,6 +2128,9 @@ mod tests {
         *lock.lock().unwrap() = Lock::Unknown;
         refused(&w, 4, now, "nobody says");
         *lock.lock().unwrap() = Lock::Unlocked;
+        w.secret = Box::new(|win| win.id == 4);
+        refused(&w, 4, now, "password field");
+        w.secret = Box::new(|_| false);
         w.ready = Box::new(|_| bail!("the keyboard permission is gone"));
         refused(&w, 4, now, "permission");
         w.keys = Box::new(|| bail!("the active keyboard layout has no key for V"));
@@ -1892,44 +2138,61 @@ mod tests {
         assert_eq!(pressed.load(Ordering::SeqCst), 1);
     }
 
-    /// The screen can be locked while a lost session is opened again.
+    /// The screen can be locked while a lost session is opened again, or while an
+    /// app takes its time to tell about its field.
     #[test]
     fn the_lock_is_read_after_every_wait() {
-        let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let step = |s: &'static str| {
-            let steps = steps.clone();
-            move || steps.lock().unwrap().push(s)
-        };
-        let (key, ready, lock, press) = (step("key"), step("ready"), step("lock"), step("press"));
-        let w = Worker {
-            windows: Arc::new(Focused(4)),
-            clipboard: ClipSlot::default(),
-            keys: Box::new(move || {
-                key();
-                Ok(CTRL_V)
-            }),
-            paste: Box::new(move |_, _| {
-                press();
-                Ok(())
-            }),
-            ready: Box::new(move |_| {
-                ready();
-                Ok(())
-            }),
-            lock: Box::new(move || {
-                lock();
-                Lock::Unlocked
-            }),
-            own_pid: 1,
-            hud: HudMatch {
-                app_id: String::new(),
-                title: "x".into(),
-            },
-            target: Arc::default(),
-            holds: Holds::default(),
-        };
-        assert_eq!(w.paste(4, Instant::now()).unwrap(), None);
-        assert_eq!(*steps.lock().unwrap(), ["key", "ready", "lock", "press"]);
+        for (slow, last) in [
+            (false, &["field", "press"][..]),
+            (true, &["field", "lock", "field", "lock", "press"]),
+        ] {
+            let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let step = |s: &'static str| {
+                let steps = steps.clone();
+                move || steps.lock().unwrap().push(s)
+            };
+            let (key, ready, lock, press) =
+                (step("key"), step("ready"), step("lock"), step("press"));
+            let field = step("field");
+            let w = Worker {
+                windows: Arc::new(Focused(4)),
+                clipboard: ClipSlot::default(),
+                keys: Box::new(move || {
+                    key();
+                    Ok(CTRL_V)
+                }),
+                paste: Box::new(move |_, _| {
+                    press();
+                    Ok(())
+                }),
+                ready: Box::new(move |_| {
+                    ready();
+                    Ok(())
+                }),
+                lock: Box::new(move || {
+                    lock();
+                    Lock::Unlocked
+                }),
+                secret: Box::new(move |_| {
+                    field();
+                    if slow {
+                        std::thread::sleep(FIELD_SLOW * 2);
+                    }
+                    false
+                }),
+                own_pid: 1,
+                hud: HudMatch {
+                    app_id: String::new(),
+                    title: "x".into(),
+                },
+                target: Arc::default(),
+                holds: HeldLease::default(),
+            };
+            assert_eq!(w.paste(4, Instant::now()).unwrap(), None);
+            let all = steps.lock().unwrap();
+            assert_eq!(all[..3], ["key", "ready", "lock"]);
+            assert_eq!(all[3..], *last, "slow: {slow}");
+        }
     }
 
     #[test]
@@ -2023,9 +2286,9 @@ mod tests {
 
     #[test]
     fn plasma_versions() {
-        assert_eq!(parse_version("kwin 6.7.2\n"), Some((6, 7)));
-        assert_eq!(parse_version("kwin 6.6"), Some((6, 6)));
-        assert!(parse_version("kwin 5.27.11").unwrap() < MIN_PLASMA);
+        assert_eq!(parse_version("kwin 6.7.2\n"), Some((6, 7, 2)));
+        assert_eq!(parse_version("kwin 6.6"), Some((6, 6, 0)));
+        assert!(parse_version("kwin 5.27.11").unwrap() < (6, 6, 0));
         assert_eq!(parse_version(""), None);
     }
 

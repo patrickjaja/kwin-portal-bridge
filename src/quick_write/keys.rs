@@ -11,12 +11,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::hold_keys::{read, split};
+use super::proto::Role;
+
 /// The app waits 2 s for an answer to `set-keys`, a start included.
 const ANSWER: Duration = Duration::from_millis(600);
 /// Restarts in a row before giving up; a run longer than [`HEALTHY`] resets it.
 const MAX_RESTARTS: u32 = 5;
 const HEALTHY: Duration = Duration::from_secs(60);
 const EXIT_WAIT: Duration = Duration::from_millis(500);
+const SLOW_START: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------- KWin's setting
 
@@ -133,7 +137,10 @@ pub enum KeyMsg {
     /// A `hold` or `stray` line, passed on as it is.
     Event(Value),
     Error(String),
-    /// The watcher started to work, or gave up.
+    /// Another key went down while a key of ours was taken ([`Watcher::taken`]).
+    Other,
+    /// The watcher started to work, gave up, or answered about its keys when no
+    /// request waited for it.
     Changed,
 }
 
@@ -157,12 +164,34 @@ impl Keys {
         }
     }
 
-    fn roles(&self) -> [(&'static str, &str); 3] {
+    pub fn roles(&self) -> [(Role, &str); 3] {
         [
-            ("dictate", &self.dictate),
-            ("talk", &self.talk),
-            ("card", &self.card),
+            (Role::Dictate, &self.dictate),
+            (Role::Talk, &self.talk),
+            (Role::Card, &self.card),
         ]
+    }
+
+    /// The other roles off.
+    pub fn only(&self, keep: impl Fn(Role) -> bool) -> Self {
+        let kept = |role, name: &String| {
+            if keep(role) {
+                name.clone()
+            } else {
+                "off".into()
+            }
+        };
+        Self {
+            talk: kept(Role::Talk, &self.talk),
+            card: kept(Role::Card, &self.card),
+            dictate: kept(Role::Dictate, &self.dictate),
+        }
+    }
+
+    /// Does the watcher have to serve a role, or would it once it has a key?
+    pub fn want_modifier(&self) -> bool {
+        let (taken, watched) = split(&read(self.roles()));
+        !watched.is_empty() || taken.is_empty()
     }
 }
 
@@ -175,18 +204,25 @@ struct State {
     /// Role of a hold that was reported and not ended.
     holding: Option<String>,
     answer: Option<(u64, Sender<Value>)>,
+    /// When it was asked for, and what the watcher said to it.
+    asked: Option<Instant>,
+    result: Option<Value>,
     next_id: u64,
     /// Why there is no watcher, in plain words.
     down: Option<String>,
-    /// Started, and its first line has not come yet.
-    starting: bool,
+    /// Started then, and its first line has not come yet.
+    starting: Option<Instant>,
     stopping: bool,
     /// Wanted again after `stopping`: the supervisor starts a new one.
     again: bool,
     /// A thread is looking after the watcher.
     supervised: bool,
     /// The screen is locked: no keys are watched.
-    paused: bool,
+    locked: bool,
+    /// Nor while a new key is recorded.
+    lent: bool,
+    /// A hold key that KDE took for Quick write is down.
+    taken: bool,
 }
 
 pub struct Watcher {
@@ -213,7 +249,7 @@ impl State {
 
     /// Send the keys that count right now.
     fn apply(&mut self) -> Option<mpsc::Receiver<Value>> {
-        let keys = match (&self.keys, self.paused) {
+        let keys = match (&self.keys, self.paused()) {
             (Some(k), false) => k.clone(),
             _ => Keys::off(),
         };
@@ -221,7 +257,30 @@ impl State {
         let id = self.next_id;
         let (tx, rx) = mpsc::channel();
         self.answer = Some((id, tx));
+        self.asked = Some(Instant::now());
+        self.result = None;
         self.write(&set_keys_line(id, &keys)).then_some(rx)
+    }
+
+    fn paused(&self) -> bool {
+        self.locked || self.lent
+    }
+
+    /// It should have said something by now: XWayland starts on demand and can
+    /// take a while, but not this long.
+    fn is_stuck(&self) -> bool {
+        self.starting.is_some_and(|t| t.elapsed() > SLOW_START)
+    }
+
+    fn why_down(&self) -> Option<String> {
+        if self.is_stuck() {
+            return Some("the key watcher does not start".into());
+        }
+        self.starting.is_none().then(|| self.down.clone()).flatten()
+    }
+
+    fn tell_taken(&mut self) {
+        self.write(&json!({"op": "taken", "on": self.taken}).to_string());
     }
 
     /// The watcher is gone: its hold is spoiled and ends now.
@@ -257,8 +316,7 @@ impl Watcher {
     /// `None`: it works, or is just starting (XWayland starts on demand and
     /// can take a while).
     pub fn why_down(&self) -> Option<String> {
-        let s = lock(&self.state);
-        if s.starting { None } else { s.down.clone() }
+        lock(&self.state).why_down()
     }
 
     /// Start it if it is not running; waits up to `wait` for its first line.
@@ -270,13 +328,13 @@ impl Watcher {
                 // ending. It looks at this under the same lock.
                 s.stopping = false;
                 s.again = true;
-                s.starting = true;
+                s.starting = Some(Instant::now());
             }
             let spawn = !s.supervised;
             if spawn {
                 s.supervised = true;
                 s.stopping = false;
-                s.starting = true;
+                s.starting = Some(Instant::now());
             }
             spawn
         };
@@ -288,61 +346,94 @@ impl Watcher {
             if spawned.is_err() {
                 let mut s = lock(&self.state);
                 s.supervised = false;
-                s.starting = false;
+                s.starting = None;
                 return;
             }
         }
         let until = Instant::now() + wait;
-        while lock(&self.state).starting && Instant::now() < until {
+        while lock(&self.state).starting.is_some() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     /// Assign the keys: the `set-keys` result.
     pub fn set_keys(&self, keys: Keys) -> Value {
-        let (rx, later) = {
+        let rx = {
             let mut s = lock(&self.state);
             s.keys = Some(keys.clone());
-            (s.apply(), s.starting || s.paused)
+            let later = s.starting.is_some() || s.paused();
+            s.apply().filter(|_| !later)
         };
-        if later {
-            // It gets them with its first line, or when the screen is unlocked.
-            // Should it fail to start, the capabilities say so.
-            return bind_all(&keys);
-        }
         if let Some(v) = rx.and_then(|rx| rx.recv_timeout(ANSWER).ok()) {
             return v;
         }
-        let why = self
-            .why_down()
-            .unwrap_or_else(|| "the key watcher did not answer".into());
-        refuse_all(&keys, &why)
+        self.current(&keys)
+    }
+
+    /// The `set-keys` result as of now, for the keys that were assigned last.
+    /// Whenever it can have changed without a request, [`KeyMsg::Changed`] says so.
+    pub fn current(&self, keys: &Keys) -> Value {
+        let s = lock(&self.state);
+        if let Some(why) = s.why_down() {
+            return refuse_all(keys, &why);
+        }
+        let later = s.starting.is_some() || s.paused();
+        match &s.result {
+            // It gets them with its first line, or when the screen is unlocked.
+            _ if later => bind_all(keys),
+            Some(v) => v.clone(),
+            None if s.asked.is_some_and(|t| t.elapsed() < ANSWER) => bind_all(keys),
+            None => refuse_all(keys, "the key watcher did not answer"),
+        }
     }
 
     /// While the screen is locked no hold may start, and the release of a key
     /// that is held now would never be seen.
-    pub fn pause(&self, paused: bool) {
+    pub fn lock(&self, locked: bool) {
+        self.pause(|s| s.locked = locked);
+    }
+
+    /// A new key is being recorded: none may start a hold meanwhile.
+    pub fn lend(&self, lent: bool) {
+        self.pause(|s| s.lent = lent);
+    }
+
+    fn pause(&self, change: impl FnOnce(&mut State)) {
         let mut s = lock(&self.state);
-        if s.paused != paused {
-            s.paused = paused;
+        let before = s.paused();
+        change(&mut s);
+        if s.paused() != before {
             s.apply();
+        }
+    }
+
+    /// Tells the watcher that a key of ours is down which it cannot see: it
+    /// starts no hold then and reports every other key.
+    pub fn taken(&self) -> impl Fn(bool) + Send + use<> {
+        let state = self.state.clone();
+        move |on| {
+            let mut s = lock(&state);
+            s.taken = on;
+            s.tell_taken();
         }
     }
 
     /// End it (stdin EOF, then a kill).
     pub fn stop(&self) {
-        let (child, up) = {
+        let child = {
             let mut s = lock(&self.state);
             s.stopping = true;
             s.again = false;
-            s.starting = false;
+            s.starting = None;
             s.stdin = None;
             s.down = Some("the key watcher is not running".into());
-            (s.child.take(), s.end_hold())
+            // Under the lock, like every line of a hold: its end must not
+            // overtake its begin.
+            for e in s.end_hold() {
+                (self.sink)(KeyMsg::Event(e));
+            }
+            s.child.take()
         };
-        for e in up {
-            (self.sink)(KeyMsg::Event(e));
-        }
         if let Some(mut c) = child {
             let until = Instant::now() + EXIT_WAIT;
             while matches!(c.try_wait(), Ok(None)) && Instant::now() < until {
@@ -367,7 +458,7 @@ pub fn refuse_all(keys: &Keys, why: &str) -> Value {
         .roles()
         .into_iter()
         .filter(|(_, k)| !matches!(*k, "" | "off"))
-        .map(|(role, _)| (role.to_owned(), json!(why)))
+        .map(|(role, _)| (role.as_str().to_owned(), json!(why)))
         .collect();
     json!({"bound": [], "refused": refused})
 }
@@ -376,7 +467,7 @@ fn bind_all(keys: &Keys) -> Value {
     let roles = keys.roles().into_iter();
     let bound: Vec<&str> = roles
         .filter(|(_, k)| !matches!(*k, "" | "off"))
-        .map(|(role, _)| role)
+        .map(|(role, _)| role.as_str())
         .collect();
     json!({"bound": bound, "refused": {}})
 }
@@ -387,28 +478,27 @@ fn supervise(state: &Mutex<State>, path: &Path, sink: &Sink) {
     loop {
         let started = Instant::now();
         let why = run_once(state, path, sink);
-        let (up, went_on, ended) = {
+        let (went_on, ended) = {
             let mut s = lock(state);
             s.stdin = None;
             if let Some(mut c) = s.child.take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
-            let up = s.end_hold();
+            for e in s.end_hold() {
+                sink(KeyMsg::Event(e));
+            }
             // Decided under the lock: `start` either sees this thread go on, or
             // sees that it is gone.
             let went_on = std::mem::take(&mut s.again);
             if s.stopping {
                 s.supervised = false;
             } else if !went_on {
-                s.starting = false;
+                s.starting = None;
                 s.down = Some(why.clone());
             }
-            (up, went_on, s.stopping)
+            (went_on, s.stopping)
         };
-        for e in up {
-            sink(KeyMsg::Event(e));
-        }
         if ended {
             return;
         }
@@ -483,8 +573,11 @@ fn run_once(state: &Mutex<State>, path: &Path, sink: &Sink) -> String {
                 let mut s = lock(state);
                 s.down = None;
                 s.apply();
+                if s.taken {
+                    s.tell_taken();
+                }
                 // Last: `start` waits for it.
-                s.starting = false;
+                s.starting = None;
                 drop(s);
                 sink(KeyMsg::Changed);
             }
@@ -492,13 +585,15 @@ fn run_once(state: &Mutex<State>, path: &Path, sink: &Sink) -> String {
                 return v["reason"].as_str().unwrap_or("no reason").to_owned();
             }
             Some("hold") => {
-                lock(state).holding = v["down"]
+                let mut s = lock(state);
+                s.holding = v["down"]
                     .as_bool()
                     .unwrap_or(false)
                     .then(|| v["key"].as_str().unwrap_or("").to_owned());
                 sink(KeyMsg::Event(v));
             }
             Some("stray") => sink(KeyMsg::Event(v)),
+            Some("other") => sink(KeyMsg::Other),
             Some("error") => sink(KeyMsg::Error(
                 v["msg"].as_str().unwrap_or("unknown").to_owned(),
             )),
@@ -506,7 +601,13 @@ fn run_once(state: &Mutex<State>, path: &Path, sink: &Sink) -> String {
                 let mut s = lock(state);
                 if let Some((id, tx)) = s.answer.take() {
                     if v["id"] == json!(id) {
-                        let _ = tx.send(v["result"].clone());
+                        s.result = Some(v["result"].clone());
+                        drop(s);
+                        if tx.send(v["result"].clone()).is_err() {
+                            // Nobody waits for it: after a start, an unlock, or
+                            // too late.
+                            sink(KeyMsg::Changed);
+                        }
                     } else {
                         s.answer = Some((id, tx));
                     }
@@ -575,11 +676,22 @@ mod tests {
 
     /// A stand-in watcher: a shell script.
     fn fake(name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = std::env::temp_dir().join(format!("kpb-qw-{name}-{}", std::process::id()));
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_program(&p, body);
         p
+    }
+
+    /// By another process: a descriptor of this one, open for writing, would be
+    /// inherited by whatever another test starts in that moment, and the program
+    /// could not be run ("Text file busy").
+    fn write_program(path: &Path, body: &str) {
+        let script = r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#;
+        let done = Command::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(path)
+            .arg(body)
+            .status();
+        assert!(done.unwrap().success());
     }
 
     #[test]
@@ -685,7 +797,7 @@ sleep 0.2"#,
             KeyMsg::Error(_)
         ) {}
         w.stop();
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        write_program(&path, body);
         w.start(Duration::from_secs(3));
         assert!(w.running());
         w.stop();
@@ -735,11 +847,11 @@ sleep 0.2"#,
         w.start(Duration::from_secs(3));
         // Not answered by the stand-in; only what it was sent counts.
         lock(&w.state).keys = Some(dictate());
-        w.pause(true);
-        w.pause(true);
+        w.lock(true);
+        w.lock(true);
         // The app is not told that its keys are gone for good.
         assert_eq!(w.set_keys(dictate())["bound"], json!(["dictate"]));
-        w.pause(false);
+        w.lock(false);
         let read = || std::fs::read_to_string(&seen).unwrap_or_default();
         let until = Instant::now() + Duration::from_secs(5);
         while read().lines().count() < 4 && Instant::now() < until {

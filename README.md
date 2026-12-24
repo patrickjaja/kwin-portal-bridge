@@ -197,8 +197,9 @@ D-Bus `org.kde.KGlobalAccel` on `/kglobalaccel`:
   registration (no live holder), it is removed first. Then
   `globalShortcutsByKey` for bare Escape with match types Equal (exactly
   Escape) and Shadows (every sequence that contains Escape, such as `Esc, X`
-  or `Ctrl+X, Esc`). If another component owns one, the watcher refuses with
-  an `error` line naming it and exit 2, and changes nothing. Otherwise
+  or `Ctrl+X, Esc`). If another component that is active owns one, the watcher
+  refuses with an `error` line naming it and exit 2, and changes nothing (see
+  [Entries of programs that are gone](#entries-of-programs-that-are-gone)). Otherwise
   `doRegister` and `setShortcutKeys([Escape], SetPresent | NoAutoloading)`,
   then it listens for the component's `globalShortcutPressed` signal. Before
   Plasma 6.7 kglobalaccel itself drops a key that another shortcut uses; that
@@ -265,6 +266,32 @@ Tests: `tests/abort_watch.rs` drives the binary against a mock kglobalaccel
 sets `KPB_REQUIRE_DBUS_TESTS=1`). `scripts/kglobalaccel-smoke/run.sh` runs the
 same flow against the real kglobalaccel daemon library on a private bus and
 checks the real `kglobalshortcutsrc` (see the script header).
+
+### Entries of programs that are gone
+
+kglobalaccel keeps a shortcut in its list, and in `kglobalshortcutsrc`, after its
+program has let go of it (Claude's own Quick write leaves Escape, Ctrl+Escape and
+Ctrl+Shift+Escape there). Such an entry gets no key: only present shortcuts do,
+and `isActive` of `/component/<name>` is false when a component has none. So
+`abort-watch` and `quick-write` ask that, for Escape, the other card keys and
+function keys alike:
+
+- Not active: the key is taken, with a line on stderr. The entry stays as it is.
+- Active: refused. kglobalaccel does not say which shortcut of an active
+  component is present, so each of them counts. It does not notice either when a
+  program crashes: the entries of a native KDE program stay active then, and are
+  refused until kglobalaccel restarts.
+- A sequence such as `Esc, X` or `Meta+K, F8`: always refused. KDE looks for the
+  last key alone first, so beside ours the sequence would be dead when its
+  program comes back.
+- The program comes back while the key is ours: KDE sends the key to the older
+  entry, so to that program, until it lets go. `abort-watch` stays armed and logs
+  both moments. A function key of `quick-write` becomes `refused` (`owned`), and
+  a hold in progress ends. Escape during a card is looked at again with the next
+  card.
+- Before Plasma 6.7 KDE gives a listed key to nobody else, whether the entry is
+  active or not, and on X11 such an entry can still catch the key. There it stays
+  a refusal: remove the entry in System Settings > Keyboard > Shortcuts.
 
 ## `overlay`: edge indicator and drawn cursor (optional contract addition)
 
@@ -340,14 +367,23 @@ up everything in the table, `deactivate` takes it down again.
 
 | Part | How |
 |---|---|
-| Hold keys | `x11-bridge hold-watch` on XWayland, which only listens. KWin's own setting "Legacy X11 App Support" decides what it sees: with "never" there is no hold key, with the default a letter typed under Right Shift or AltGr is not seen. The setting is changed only when the user asks for it (`setup-run`) |
-| Escape, Return, Tab, page keys while a card is up | kglobalaccel session shortcuts, component `claude-quick-write-<app id>`; Escape also together with the hold keys. A key the user already bound stays theirs |
+| Hold keys: Ctrl, Shift, Alt, left or right, alone or two of them | `x11-bridge hold-watch` on XWayland, which only listens. KWin's own setting "Legacy X11 App Support" decides what it sees: with "never" there is no hold key, with the default a letter typed under Right Shift or AltGr is not seen. The setting is changed only when the user asks for it (`setup-run`) |
+| Hold keys: F1 to F12, Pause, Scroll Lock, Insert, Menu | kglobalaccel session shortcuts, component `claude-quick-write-hold-<app id>`, one action per role. No app gets the key while Quick write is on, and KDE's X11 setting does not matter. A key that somebody else has is refused with the owner's name. See [Function keys](#function-keys-as-hold-keys) |
+| Escape, Return, Tab, page keys while a card is up | kglobalaccel session shortcuts, component `claude-quick-write-<app id>`; Escape also together with the hold keys. A key the user already bound stays theirs, unless its program is gone ([details](#entries-of-programs-that-are-gone)) |
 | Hold keys and the lock | a hold key that is released while the screen is locked stays pressed for XWayland: the first hold after unlocking does nothing, the second works |
 | Windows and the card | one KWin script loaded while the process runs, plus short ones per request that unload themselves. The card is kept above, out of the task bar, bottom centre, and has the keyboard only when `focus` asked for it: when the window under it closes, the one used before gets it (on the same desktop and activity). It is not visible above a fullscreen window until it has the focus |
 | Focused field | AT-SPI (`cu-atspi`). `--ax-lease` keeps KDE's accessibility switch on while the process runs, because Qt apps answer only then. When another program turned it off, the next hold turns it on again |
 | Clipboard | data-control, all formats; the text carries `x-kde-passwordManagerHint`, so Klipper does not record it. A saved copy is put back with that mark only if it had it. Klipper's own notes (`application/x-kde-onlyReplaceEmpty`, `application/x-kde-syncselection`, `x-kde-force-image-copy`) are neither saved nor offered: KWin refuses a source with the first one |
 | Paste | a RemoteDesktop portal session for the keyboard only, with its own remembered permission (`quick-write-token-<app id>.json`). Plasma asks once and then shows a short notice at each start; a "no" is remembered and asked again only on request. Ctrl+V is pressed on the key that is V on the active layout; a layout without Latin letters (Russian, Greek) uses the key that is V on the user's other layouts, or Shift+Insert when all layouts are like that. Nothing is pressed when the keymap cannot be read, a Latin layout has no V, those other layouts disagree, or the active layout is unknown and the layouts would need different keys |
 | Lock | logind `LockedHint`, else `org.freedesktop.ScreenSaver`: ends a hold. For each `paste` both are asked at that moment; "locked" from one of them or no answer from both refuses it |
+
+Right before the keys, after the portal session is ready, `paste` looks once more:
+the window, the lock, then the focused field. When a password field has the
+keyboard by then (the user moved on inside the same window) nothing is pressed.
+A field that cannot be read within 300 ms does not stop the paste; after a read
+of more than 100 ms everything is looked at once more. The field costs 4 ms in
+GTK, 13 ms in KWrite and 3 ms in an app without accessibility (medians, Plasma
+6.7.2 VM).
 
 `paste` answers `{"pasted":false,"reason":"..."}` when no key was pressed. A request
 that is older than 2.5 s is refused (`PASTE_MAX_AGE` in `src/quick_write/mod.rs`),
@@ -361,16 +397,75 @@ portal does not answer, no key is pressed: it would arrive later, in any window.
 On every exit (stdin EOF, `quit`, signals, the app's end) all of it is removed. Keys
 that the app does not ask for again within 30 s go back to the other apps.
 kglobalaccel keeps shortcuts of a killed program, which would leave Escape and
-Return dead in every app, so a small guard process (`quick-write-guard`) waits
-for the end of `quick-write` and removes what is left: first the keys, then the
-KWin scripts and the accessibility lease. It runs from a copy in memory, because an
+Return, or a hold key like F8, dead in every app, so a small guard process
+(`quick-write-guard`) waits for the end of `quick-write` and removes what is
+left: first the keys, then the KWin scripts and the accessibility lease. It runs from a copy in memory, because an
 AppImage's file system goes away with the app. Should both be killed, the loaded KWin
-script notices it within 2 s and unregisters the keys. The accessibility switch
+script notices it, within 2 s while a card is up and else when another window gets
+the keyboard, and unregisters the keys. The next `activate` does it as well. The accessibility switch
 then stays on: a `quick-write` that is only started leaves it alone, the next
 `activate` takes the lease over, and the switch goes off when that one ends (a
 `doctor` call also puts it back). Both processes hold
 `$XDG_RUNTIME_DIR/claude-quick-write/<app id>.lock`, and a new `quick-write`
 waits for it.
+
+### Function keys as hold keys
+
+`set-keys` takes the names of wlroots-bridge's `hold.rs` (`f8`, `left-control`,
+`right-control+right-shift`, `pause`, ...). The answer has `detail` per role: the
+`cost` of a key that works (`shared`: apps get it too, `taken`: they do not) or
+the `code` of a refusal (`owned` with `owner`, `same-key`, `unsupported`).
+`caps.holdKeys.classes` says which kinds can be used right now. `pause-keys` with
+`on: true` gives every key back for a recording, until `on: false`, the next
+`set-keys` or 60 s have passed; `recheck` and `setup-run` do not end it.
+
+A role is `bound` only when kglobalaccel confirmed this very key. What becomes of
+a key later (a retry, the end of a recording, a restarted kglobalaccel or key
+watcher) is told in a `caps` event, whose `keys` is the `set-keys` answer as of
+then.
+
+Holds of both sources go through one arbiter (`src/quick_write/hold_keys.rs`): a
+key of the one source is just another key for a hold of the other. The watcher is
+told when a function key is down (`taken`) and reports other keys then.
+
+What KWin says about a held F8, measured:
+
+- Press and release come within 2 ms. A press shorter than the hold delay is no
+  event. The end of a hold is reported 20 ms after the release: before 6.8.4
+  another shortcut (Escape) ends ours first and reports itself right after.
+- **A letter during the hold.** Up to Plasma 6.8.3 kglobalaccel reports the
+  release when *any* key comes up. Nothing tells that apart from the real one, so
+  a letter ends the hold as if the user had let go, and the text is written
+  (`caps.notes` says so). From 6.8.4 on the release is the key's own, and the
+  letter shows in the repeat signals: the keyboard repeats only the key pressed
+  last, so a hold key that was silent for more than 400 ms before its release was
+  not the last one, and the hold ends with `stray`. Not seen: a letter within
+  about 0.7 s of the press or 0.4 s of the release, and any letter when the user
+  turned key repetition off.
+- **The release can be missing.** While the window with the keyboard inhibits
+  global shortcuts (a virtual machine, a remote desktop viewer) KWin reports
+  neither repeat signals nor the release. So a key without any signal for 2 s
+  (longer with a slow repetition) is looked at: KWin has to answer 7 times in a
+  row, each within 150 ms, and the key must be one that repeats (`wl_keyboard`
+  says whether KWin does, earlier signals whether the key does). If there
+  is still no signal the hold ends, 2.7 s after the last one: as a release when
+  another window got the keyboard in that moment, else with `stray`. "In that
+  moment" is judged like a release: a window that came when the key had been silent
+  for more than 400 ms already came after a letter. A busy KWin,
+  a slow or a disabled repetition never end a hold. The limits: a key that is
+  really still held in such a window ends there too, because nothing tells the
+  two apart (`caps.notes` says so); a window that inhibits shortcuts later than
+  0.5 s after it got the keyboard ends the hold with `stray`; and with key
+  repetition off only the 125 s limit ends it.
+- The lost release comes at the next press of the key, in the same moment
+  (6.8.4). When it is reported after the press, the hold starts after 600 ms, as
+  below.
+- Ctrl, Shift, Alt, arrows and other function keys do cancel, as far as KDE
+  passes them to X11 apps; Escape always does.
+- Up to 6.8.3 the release of a key that was pressed before F8 looks like the end
+  of a tap. The first repeat signal corrects that: the hold then starts after the
+  keyboard's repeat delay (600 ms) instead of 400 ms.
+- F13 to F24 are refused: keymaps give them other names.
 
 `doctor` reports `quickWrite`: `available`, `reason`, the capabilities, `notes`
 (limits, for users) and `setup` (steps that are open for the user).

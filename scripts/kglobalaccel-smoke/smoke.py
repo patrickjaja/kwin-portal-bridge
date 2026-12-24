@@ -20,7 +20,8 @@ bus = subprocess.Popen(["dbus-daemon", f"--config-file={T}/bus.conf", "--nofork"
 addr = bus.stdout.readline().strip()
 assert addr.startswith(f"unix:path={T}/") and addr != os.environ.get("DBUS_SESSION_BUS_ADDRESS"), addr
 env = {"PATH": os.environ["PATH"], "DBUS_SESSION_BUS_ADDRESS": addr, "XDG_CONFIG_HOME": f"{T}/cfg",
-       "XDG_STATE_HOME": f"{T}/state", "XDG_DATA_HOME": f"{T}/data", "XDG_RUNTIME_DIR": f"{T}/run", "HOME": f"{T}/home"}
+       "XDG_STATE_HOME": f"{T}/state", "XDG_DATA_HOME": f"{T}/data", "XDG_RUNTIME_DIR": f"{T}/run", "HOME": f"{T}/home",
+       "XDG_SESSION_TYPE": "wayland"}
 host = subprocess.Popen([HOST], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(f"{T}/host.err", "w"), text=True, env=env, bufsize=1)
 print("host:", host.stdout.readline().strip())
 passed = failed = 0
@@ -125,7 +126,36 @@ try:
     w = Watch(); line = w.line(5); print("line:", line)
     check("Esc, X refuses (exit 2)", w.p.wait(5), 2)
     check("message names it", "Vi: Leave" in (line or ""), True)
+    busctl("/kglobalaccel", "org.kde.KGlobalAccel", "setInactive", "as", "4", "org.example.vi", "leave", "Vi", "Leave")
+    check("its program is gone", busctl("/component/org_example_vi", "org.kde.kglobalaccel.Component", "isActive"), "b false")
+    w = Watch(); line = w.line(5)
+    check("Esc, X still refuses (exit 2)", w.p.wait(5), 2)
+    check("message names it", "Vi: Leave" in (line or ""), True)
     busctl("/kglobalaccel", "org.kde.KGlobalAccel", "unregister", "ss", "org.example.vi", "leave")
+
+    print("== an entry of a program that is gone (upstream's Quick write)")
+    THEIRS = ("com.anthropic.Claude.Dictation", "cancel", "Claude Dictation", "Cancel")
+    def theirs(present, flags="6"):
+        if present:
+            busctl("/kglobalaccel", "org.kde.KGlobalAccel", "doRegister", "as", "4", *THEIRS)
+            busctl("/kglobalaccel", "org.kde.KGlobalAccel", "setShortcutKeys", "asa(ai)u", "4", *THEIRS, "1", "4", "16777216", "0", "0", "0", flags)
+        else:
+            busctl("/kglobalaccel", "org.kde.KGlobalAccel", "setInactive", "as", "4", *THEIRS)
+        return busctl("/component/com_anthropic_Claude_Dictation", "org.kde.kglobalaccel.Component", "isActive")
+    check("their program runs", theirs(True), "b true")
+    w = Watch(); line = w.line(5); check("refused while it runs", w.p.wait(5), 2)
+    check("message names it", "(Claude Dictation: Cancel)" in (line or ""), True)
+    check("their program is gone", theirs(False), "b false")
+    check("its entry holds no key", press(), "handled=0")
+    w = Watch(); check("arms beside the entry", w.line(5), '{"event":"ready","mechanism":"kglobalaccel","syntheticSafe":false}')
+    press(); check("abort", w.line(), '{"event":"abort"}')
+    check("their program is back", theirs(True, "2"), "b true"); time.sleep(0.7)
+    press(); check("Escape is theirs then, not ours", w.line(0.4), None)
+    theirs(False); time.sleep(0.7)
+    press(); check("ours again when it is gone", w.line(), '{"event":"abort"}')
+    w.p.stdin.close(); check("exit 0", w.p.wait(5), 0)
+    check("their entry is still listed", "Claude Dictation" in busctl("/kglobalaccel", "org.kde.KGlobalAccel", "globalShortcutsByKey", "(ai)(i)", "4", "16777216", "0", "0", "0", "0"), True)
+    busctl("/kglobalaccel", "org.kde.KGlobalAccel", "unregister", "ss", *THEIRS[:2])
 
     print("== kglobalaccel goes away while armed")
     w = Watch(); print("ready:", w.line(5))

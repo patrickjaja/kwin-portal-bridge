@@ -124,23 +124,39 @@ struct Watcher {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
+    /// What it wrote to stderr.
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Watcher {
     fn spawn(address: &str, runtime_dir: &Path) -> Self {
+        Self::spawn_on(address, runtime_dir, "wayland")
+    }
+
+    fn spawn_on(address: &str, runtime_dir: &Path, session: &str) -> Self {
         let mut child = Command::new(BIN)
             .arg("abort-watch")
             .env_clear()
             .env("DBUS_SESSION_BUS_ADDRESS", address)
             .env("XDG_RUNTIME_DIR", runtime_dir)
             .env("HOME", runtime_dir)
+            .env("XDG_SESSION_TYPE", session)
             // tracing would write to stdout: must stay off for abort-watch.
             .env("RUST_LOG", "trace")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                seen.lock().unwrap().push(line);
+            }
+        });
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
@@ -155,6 +171,7 @@ impl Watcher {
             stdin: child.stdin.take(),
             child,
             lines,
+            log,
         }
     }
 
@@ -169,6 +186,15 @@ impl Watcher {
 
     fn expect_ready(&self) {
         self.expect(r#"{"event":"ready","mechanism":"kglobalaccel","syntheticSafe":false}"#);
+    }
+
+    /// Wait for its last line on stderr.
+    fn expect_log(&self, want: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.log.lock().unwrap().last().is_none_or(|l| l != want) {
+            assert!(Instant::now() < end, "{want}: {:?}", self.log);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn quiet(&self, ms: u64) {
@@ -211,6 +237,8 @@ struct Act {
     present: bool,
     fresh: bool,
     friendly: String,
+    /// Its age: the oldest one that is present gets the key.
+    serial: usize,
 }
 
 #[derive(Debug, Default)]
@@ -218,8 +246,16 @@ struct State {
     /// component -> (friendly, actions)
     components: BTreeMap<String, (String, BTreeMap<String, Act>)>,
     log: Vec<String>,
+    serials: usize,
     /// `setShortcutKeys` with SetPresent only (resume) returns no keys.
     fail_regrab: bool,
+}
+
+impl State {
+    fn next_serial(&mut self) -> usize {
+        self.serials += 1;
+        self.serials
+    }
 }
 
 fn trim(seq: &[i32]) -> Vec<i32> {
@@ -321,11 +357,11 @@ impl Mock {
                     Ok(Cmd::Press(reply)) => {
                         let hit = {
                             let s = shared.lock().unwrap();
-                            s.components.iter().find_map(|(c, (_, acts))| {
-                                acts.iter()
-                                    .find(|(_, a)| a.present && a.keys.iter().any(|k| is_esc(k)))
-                                    .map(|(name, _)| (c.clone(), name.clone()))
-                            })
+                            let all = s.components.iter();
+                            all.flat_map(|(c, (_, acts))| acts.iter().map(move |a| (c, a)))
+                                .filter(|(_, (_, a))| a.present && a.keys.iter().any(|k| is_esc(k)))
+                                .min_by_key(|(_, (_, a))| a.serial)
+                                .map(|(c, (name, _))| (c.clone(), name.clone()))
                         };
                         if let Some((component, action)) = &hit {
                             let signal = Message::new_signal(
@@ -387,20 +423,35 @@ impl Mock {
     }
 
     fn add_foreign(&self, seq: Vec<i32>) {
-        self.state.lock().unwrap().components.insert(
-            "org.example.app".into(),
-            (
-                "Example".into(),
-                BTreeMap::from([(
-                    "cancel".into(),
-                    Act {
-                        keys: vec![seq],
-                        present: false,
-                        fresh: false,
-                        friendly: "Cancel".into(),
-                    },
-                )]),
-            ),
+        self.add_component(
+            "org.example.app",
+            "Example",
+            vec![("cancel", "Cancel", seq)],
+        );
+    }
+
+    fn set_present(&self, component: &str, present: bool) {
+        let mut s = self.state.lock().unwrap();
+        let acts = &mut s.components.get_mut(component).unwrap().1;
+        acts.values_mut().for_each(|a| a.present = present);
+    }
+
+    fn add_component(&self, name: &str, friendly: &str, actions: Vec<(&str, &str, Vec<i32>)>) {
+        let mut s = self.state.lock().unwrap();
+        let serial = s.next_serial();
+        let act = |(name, friendly, seq): (&str, &str, Vec<i32>)| {
+            let act = Act {
+                serial,
+                keys: vec![seq],
+                present: true,
+                fresh: false,
+                friendly: friendly.into(),
+            };
+            (name.to_owned(), act)
+        };
+        s.components.insert(
+            name.into(),
+            (friendly.into(), actions.into_iter().map(act).collect()),
         );
     }
 }
@@ -425,6 +476,7 @@ fn handle(state: &Mutex<State>, msg: &Message) -> Option<Message> {
         match member.as_str() {
             "doRegister" => {
                 let id: Vec<String> = msg.read1().ok()?;
+                let serial = s.next_serial();
                 let entry = s
                     .components
                     .entry(id[0].clone())
@@ -434,6 +486,7 @@ fn handle(state: &Mutex<State>, msg: &Message) -> Option<Message> {
                     present: false,
                     fresh: true,
                     friendly: id[3].clone(),
+                    serial,
                 });
                 Some(msg.method_return())
             }
@@ -542,6 +595,10 @@ fn handle(state: &Mutex<State>, msg: &Message) -> Option<Message> {
             "shortcutNames" => {
                 let names: Vec<String> = s.components[&component].1.keys().cloned().collect();
                 Some(msg.method_return().append1(names))
+            }
+            "isActive" => {
+                let active = s.components[&component].1.values().any(|a| a.present);
+                Some(msg.method_return().append1(active))
             }
             "cleanUp" => {
                 let acts = &mut s.components.get_mut(&component).unwrap().1;
@@ -668,6 +725,73 @@ fn a_foreign_escape_shortcut_refuses_to_arm_with_exit_2() {
     let log = mock.log();
     assert_eq!(count(&log, "doRegister"), 0, "{log:?}");
     assert!(!mock.has_component());
+}
+
+/// Upstream's Quick write leaves three entries in KDE's list when it ends.
+#[test]
+fn entries_of_a_program_that_is_gone_do_not_block_escape() {
+    if !dbus_daemon_available() {
+        return;
+    }
+    const THEIRS: &str = "com.anthropic.Claude.Dictation";
+    const CTRL: i32 = 0x0400_0000;
+    const SHIFT: i32 = 0x0200_0000;
+    const REFUSED: &str = r#"{"event":"error","message":"Escape is already used by a global shortcut (Claude Dictation: Cancel, only while you dictate)"#;
+    let bus = Bus::start();
+    let mock = Mock::start(&bus);
+    let text = "Cancel, only while you dictate";
+    let cancel = |name, key| (name, text, vec![key, 0, 0, 0]);
+    mock.add_component(
+        THEIRS,
+        "Claude Dictation",
+        vec![
+            cancel("a", ESC),
+            cancel("b", CTRL | ESC),
+            cancel("c", CTRL | SHIFT | ESC),
+        ],
+    );
+    let refused = |w: &mut Watcher| {
+        let line = w.line(Duration::from_secs(5)).unwrap();
+        assert!(line.starts_with(REFUSED), "{line}");
+        assert_eq!(w.wait(), Some(2));
+        assert!(!mock.has_component());
+    };
+    // It runs: Escape is its own.
+    refused(&mut bus.watch());
+
+    // It is gone, the entries are not.
+    mock.set_present(THEIRS, false);
+    let mut w = bus.watch();
+    w.expect_ready();
+    assert!(mock.press());
+    w.expect(r#"{"event":"abort"}"#);
+    let says = |text: &str| w.expect_log(&format!("[kwin-portal-bridge] abort-watch: {text}"));
+    says(
+        "Escape is also listed for Claude Dictation: Cancel, only while you dictate, \
+         which does not use it now: taken",
+    );
+    // It comes back: Escape is its own, the older entry. The watcher stays.
+    mock.set_present(THEIRS, true);
+    says(
+        "Escape goes to another program for now: \
+         Claude Dictation: Cancel, only while you dictate",
+    );
+    assert!(mock.press());
+    w.quiet(200);
+    mock.set_present(THEIRS, false);
+    says("Escape stops Computer Use again");
+    assert!(mock.press());
+    w.expect(r#"{"event":"abort"}"#);
+    w.close();
+    assert_eq!(w.wait(), Some(0));
+
+    // On X11 such an entry can still keep the key from us.
+    let run = bus.runtime_dir();
+    refused(&mut Watcher::spawn_on(&bus.address, &run, "x11"));
+    mock.set_present(THEIRS, true);
+    refused(&mut bus.watch());
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.components[THEIRS].1.len(), 3, "never touched");
 }
 
 #[test]
@@ -797,12 +921,17 @@ fn a_foreign_sequence_containing_escape_refuses_to_arm() {
     let bus = Bus::start();
     let mock = Mock::start(&bus);
     // `Esc, X` (a vi-style chord): a bare Escape grab would break it.
+    // Also for a program that is not there: when it comes back, KDE would still
+    // look for Escape alone first.
     mock.add_foreign(vec![ESC, 0x58, 0, 0]);
-    let mut w = bus.watch();
-    let line = w.line(Duration::from_secs(5)).unwrap();
-    assert!(line.contains("Example: Cancel"), "{line}");
-    assert_eq!(w.wait(), Some(2));
-    assert!(!mock.has_component());
+    for present in [true, false] {
+        mock.set_present("org.example.app", present);
+        let mut w = bus.watch();
+        let line = w.line(Duration::from_secs(5)).unwrap();
+        assert!(line.contains("(Example: Cancel)"), "{present}: {line}");
+        assert_eq!(w.wait(), Some(2));
+        assert!(!mock.has_component());
+    }
 }
 
 #[test]

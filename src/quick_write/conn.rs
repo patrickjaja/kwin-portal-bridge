@@ -1,9 +1,10 @@
 //! The Wayland connection of the clipboard thread: the parts of
-//! wlroots-bridge's `conn.rs` that its `clipboard.rs` (copied here) uses.
+//! wlroots-bridge's `conn.rs` that its `clipboard.rs` (copied here) uses. And
+//! [`Keyboard`], which is only here.
 
 use anyhow::{Context, Result, anyhow};
-use wayland_client::protocol::{wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BoundGlobal {
@@ -93,6 +94,56 @@ impl Dispatch<wl_registry::WlRegistry, ()> for RegistryState {
                 "zwlr_data_control_manager_v1" => state.globals.wlr_data_control = bound,
                 _ => {}
             }
+        }
+    }
+}
+
+/// Asks KWin how it repeats keys. Without a window it sees no key.
+pub struct Keyboard {
+    queue: EventQueue<RepeatInfo>,
+    info: RepeatInfo,
+    _conn: Conn,
+}
+
+/// Rate per second, and delay in ms.
+#[derive(Default)]
+struct RepeatInfo(i32, i32);
+
+impl Keyboard {
+    pub fn connect() -> Result<Self> {
+        let conn = Conn::connect()?;
+        let queue = conn.conn.new_event_queue::<RepeatInfo>();
+        conn.bind_seat(&queue.handle())?
+            .get_keyboard(&queue.handle(), ());
+        Ok(Self {
+            queue,
+            info: RepeatInfo::default(),
+            _conn: conn,
+        })
+    }
+
+    /// Rate and delay as of now; returns when KWin has answered.
+    pub fn repeat_info(&mut self) -> Result<(i32, i32)> {
+        self.queue
+            .roundtrip(&mut self.info)
+            .context("keyboard roundtrip")?;
+        Ok((self.info.0, self.info.1))
+    }
+}
+
+wayland_client::delegate_noop!(RepeatInfo: ignore wl_seat::WlSeat);
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for RepeatInfo {
+    fn event(
+        info: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::RepeatInfo { rate, delay } = event {
+            *info = Self(rate, delay);
         }
     }
 }

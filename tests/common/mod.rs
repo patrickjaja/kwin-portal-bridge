@@ -80,16 +80,51 @@ pub struct Desktop {
     pub tokens: Vec<Option<String>>,
     /// The portal is replaced by a new one, once.
     pub portal_restarts: bool,
+    /// kglobalaccel is replaced by a new one without any key, once.
+    pub kga_restarts: bool,
     /// `None`: the lock screen gives an error.
     pub locked: Option<bool>,
+    /// kglobalaccel: the keys by (component, action), kept when its owner dies.
+    pub shortcuts: BTreeMap<(String, String), Vec<i32>>,
+    /// Shortcuts of several keys, one after the other.
+    pub sequences: BTreeMap<(String, String), Vec<i32>>,
+    /// Like Plasma 6.6: a key that anybody lists is given to nobody else.
+    pub one_owner: bool,
+    /// Components whose program is gone: their keys are listed, not held.
+    pub idle: BTreeSet<String>,
+    /// It answers every change with an error.
+    pub no_changes: bool,
+    /// Signals of kglobalaccel to send: component, action, `Pressed` and so on.
+    pub signals: Vec<(String, String, &'static str)>,
+}
+
+fn component_path(component: &str) -> dbus::Path<'static> {
+    let name = component.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    format!("/component/{name}").into()
 }
 
 impl Desktop {
+    /// The actions of a component of kglobalaccel, and their keys.
+    pub fn actions(&self, component: &str) -> Vec<(&str, &[i32])> {
+        let all = self.shortcuts.iter();
+        all.filter(|((c, _), _)| c == component)
+            .map(|((_, a), k)| (a.as_str(), k.as_slice()))
+            .collect()
+    }
+
     fn answer(&mut self, msg: &Message) -> Vec<Message> {
         let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
         let iface = msg.interface().map(|i| i.to_string()).unwrap_or_default();
         self.calls.push(format!("{iface}.{member}"));
         let ok = msg.method_return();
+        if self.no_changes
+            && matches!(
+                member.as_str(),
+                "doRegister" | "setShortcutKeys" | "setInactive"
+            )
+        {
+            return vec![msg.error(&"org.freedesktop.DBus.Error.Failed".into(), c"busy")];
+        }
         match member.as_str() {
             "Get" => {
                 let (_, name): (String, String) = msg.read2().unwrap();
@@ -195,8 +230,69 @@ impl Desktop {
                 vec![msg.error(&"org.freedesktop.DBus.Error.Failed".into(), c"no")]
             }
             "getComponent" => {
-                let e = "org.kde.kglobalaccel.NoSuchComponent";
-                vec![msg.error(&e.into(), c"none")]
+                let name: String = msg.read1().unwrap();
+                if self.actions(&name).is_empty() {
+                    let e = "org.kde.kglobalaccel.NoSuchComponent";
+                    return vec![msg.error(&e.into(), c"none")];
+                }
+                vec![ok.append1(component_path(&name))]
+            }
+            "shortcutNames" => {
+                let path = msg.path().unwrap().to_string();
+                let all = self.shortcuts.keys();
+                let names = all.filter(|(c, _)| *component_path(c) == *path);
+                vec![ok.append1(names.map(|(_, a)| a.clone()).collect::<Vec<_>>())]
+            }
+            "isActive" => {
+                let path = msg.path().unwrap().to_string();
+                let all = self.shortcuts.iter();
+                let mut present = all.filter(|((c, _), keys)| {
+                    *component_path(c) == *path && !keys.is_empty() && !self.idle.contains(c)
+                });
+                vec![ok.append1(present.next().is_some())]
+            }
+            "cleanUp" => {
+                let path = msg.path().unwrap().to_string();
+                self.shortcuts
+                    .retain(|(c, _), keys| *component_path(c) != *path || !keys.is_empty());
+                vec![ok.append1(true)]
+            }
+            "globalShortcutsByKey" => {
+                let ((keys,), (kind,)): ((Vec<i32>,), (i32,)) = msg.read2().unwrap();
+                // Equal, else Shadows: only part of a sequence.
+                let all = [&self.shortcuts, &self.sequences][kind as usize].iter();
+                let users = all.filter(|(_, k)| k.contains(&keys[0]));
+                let infos = users.map(|((c, a), k)| {
+                    let s = String::new;
+                    let (a, c) = (a.clone(), c.clone());
+                    let context = "default".to_owned();
+                    // Only the first key of a sequence is told.
+                    let keys = if kind == 0 { k.clone() } else { vec![k[0]] };
+                    (a, s(), c, s(), context, s(), keys, Vec::<i32>::new())
+                });
+                vec![ok.append1(infos.collect::<Vec<_>>())]
+            }
+            "setShortcutKeys" => {
+                let (id, mut keys, _): (Vec<String>, Vec<(Vec<i32>,)>, u32) = msg.read3().unwrap();
+                for k in keys.iter_mut().filter(|_| self.one_owner) {
+                    if self.shortcuts.values().any(|other| other.contains(&k.0[0])) {
+                        k.0 = vec![0; 4];
+                    }
+                }
+                let codes = keys.iter().map(|k| k.0[0]).collect();
+                self.shortcuts.insert((id[0].clone(), id[1].clone()), codes);
+                vec![ok.append1(keys)]
+            }
+            "setInactive" => {
+                let id: Vec<String> = msg.read1().unwrap();
+                if let Some(keys) = self.shortcuts.get_mut(&(id[0].clone(), id[1].clone())) {
+                    keys.clear();
+                }
+                vec![ok]
+            }
+            "unregister" => {
+                let id: (String, String) = msg.read2().unwrap();
+                vec![ok.append1(self.shortcuts.remove(&id).is_some())]
             }
             _ => vec![ok],
         }
@@ -284,11 +380,23 @@ pub fn bus() -> Option<Bus> {
             }),
         );
         ready.send(()).unwrap();
-        while conn.process(Duration::from_millis(50)).is_ok() {
+        while conn.process(Duration::from_millis(20)).is_ok() {
+            for (component, action, what) in std::mem::take(&mut state.lock().unwrap().signals) {
+                let iface = "org.kde.kglobalaccel.Component";
+                let name = format!("globalShortcut{what}");
+                let m = Message::new_signal(&*component_path(&component), iface, name).unwrap();
+                conn.send(m.append3(component, action, 0i64)).unwrap();
+            }
             if std::mem::take(&mut state.lock().unwrap().portal_restarts) {
                 let portal = "org.freedesktop.portal.Desktop";
                 conn.release_name(portal).unwrap();
                 conn.request_name(portal, false, true, false).unwrap();
+            }
+            if std::mem::take(&mut state.lock().unwrap().kga_restarts) {
+                let kga = "org.kde.kglobalaccel";
+                conn.release_name(kga).unwrap();
+                state.lock().unwrap().shortcuts.clear();
+                conn.request_name(kga, false, true, false).unwrap();
             }
         }
     });
@@ -425,15 +533,20 @@ impl Talk {
 
     /// Wait for capabilities like this, in an event that was not looked at yet.
     pub fn caps(&mut self, is_so: impl Fn(&Value) -> bool) -> Value {
+        self.caps_event(|v| is_so(&v["caps"]))["caps"].clone()
+    }
+
+    /// The same with the keys that come with them.
+    pub fn caps_event(&mut self, is_so: impl Fn(&Value) -> bool) -> Value {
         let mut seen = std::mem::take(&mut self.events).into_iter();
         loop {
             let v = seen.next().unwrap_or_else(|| {
                 let v = self.lines.recv_timeout(WAIT);
                 v.expect("no such capabilities")
             });
-            if v["ev"] == "caps" && is_so(&v["caps"]) {
+            if v["ev"] == "caps" && is_so(&v) {
                 self.events.extend(seen);
-                return v["caps"].clone();
+                return v;
             }
         }
     }

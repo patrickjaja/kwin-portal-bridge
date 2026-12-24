@@ -330,10 +330,12 @@ fn hud_consts(hud: &HudMatch, own_pid: u32) -> Result<String> {
 /// What the loaded script needs to clean up when this process is gone.
 fn orphan_consts(app_id: &str) -> Result<String> {
     Ok(format!(
-        "const PLUGIN = {};\nconst KEY_COMPONENT = {};\nconst KEY_ACTIONS = {};\n",
+        "const PLUGIN = {};\nconst KEYS = {{ {}: {}, {}: {} }};\n",
         js_string(&plugin_name(app_id))?,
         js_string(&super::swallow::component(app_id))?,
         serde_json::to_string(&super::swallow::actions())?,
+        js_string(&super::hold_keys::component(app_id))?,
+        serde_json::to_string(&super::hold_keys::actions())?,
     ))
 }
 
@@ -465,22 +467,29 @@ function qwIsHere(w) {
 
 // kglobalaccel keeps the shortcuts of a program that was killed: Escape and
 // Return would be dead in every app. This script outlives its program, so it
-// looks after it while a card is up and shortly after.
+// looks after it while a card is up and shortly after. A hold key can be taken at
+// any time, so it also looks whenever another window gets the keyboard.
 let qwChecks = 0;
 let qwTimer = null;
 function qwCleanUp() {
-    KEY_ACTIONS.forEach((action) => callDBus("org.kde.kglobalaccel", "/kglobalaccel",
-        "org.kde.KGlobalAccel", "unregister", KEY_COMPONENT, action));
+    Object.keys(KEYS).forEach((component) => KEYS[component].forEach((action) =>
+        callDBus("org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel",
+            "unregister", component, action)));
     callDBus("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", PLUGIN);
 }
 function qwCheck() {
     if (qwCards.length === 0 && --qwChecks <= 0) {
         qwTimer.stop();
     }
+    qwLook();
+}
+function qwLook() {
     callDBus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
         "NameHasOwner", DBUS_DESTINATION, (alive) => {
             if (alive === false) {
-                qwTimer.stop();
+                if (qwTimer) {
+                    qwTimer.stop();
+                }
                 qwCleanUp();
             }
         });
@@ -571,6 +580,7 @@ workspace.windowActivated.connect((w) => {
             qwUsed.push(w);
         }
         qwReport(w);
+        qwLook();
         return;
     }
     // Still being added: see below.
@@ -703,7 +713,8 @@ mod tests {
         assert_eq!(plugin_name("x.y-z"), "claude-quick-write-x.y-z");
         let js = orphan_consts("x.y").unwrap();
         for part in [
-            r#"KEY_COMPONENT = "claude-quick-write-x.y""#,
+            r#""claude-quick-write-x.y": ["#,
+            r#""claude-quick-write-hold-x.y": ["_k_session:quick-write-hold-dictate""#,
             r#""_k_session:quick-write-escape""#,
             r#""_k_session:quick-write-pagedown""#,
         ] {

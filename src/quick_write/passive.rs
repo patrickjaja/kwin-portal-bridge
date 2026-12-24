@@ -87,6 +87,9 @@ pub fn look(app_id: &str, x11_bridge: Option<&Path>) -> Facts {
         lease: false,
         // Asked for when it counts.
         lock: true,
+        taken: false,
+        wants_modifier: true,
+        letter_ends: super::letter_ends_a_hold(),
         swallow: ask(|c| kglobalaccel_owner(c).is_ok()),
         access: match portal::first_access(app_id) {
             Access::Denied => Access::Denied,
@@ -162,7 +165,8 @@ fn request(line: &str, out: &Out, looker: &impl Looker) -> Option<Next> {
             out.respond(&id, Ok(proto::empty()));
             return Some(Next::End(Exit::Asked));
         }
-        Request::Deactivate => Ok(proto::empty()),
+        // Nothing is held.
+        Request::Deactivate | Request::PauseKeys { .. } => Ok(proto::empty()),
         Request::Recheck => Ok(looked(looker)),
         Request::Probe => Ok(probe::not_looked()),
         _ => Err(anyhow!("Quick write is not active")),
@@ -191,6 +195,9 @@ mod tests {
                 lease: false,
                 lock: true,
                 swallow: true,
+                taken: false,
+                wants_modifier: true,
+                letter_ends: false,
                 access: Access::Unknown,
             }
         }
@@ -239,6 +246,7 @@ mod tests {
                 r#"{"id":1,"op":"recheck"}"#,
                 r#"{"id":2,"op":"probe"}"#,
                 r#"{"id":3,"op":"deactivate"}"#,
+                r#"{"id":4,"op":"pause-keys","on":true}"#,
             ],
             Msg::Signal,
         );

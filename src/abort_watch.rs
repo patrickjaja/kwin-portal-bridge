@@ -14,7 +14,8 @@
 //!   [`COMPONENT`], [`ACTION`], [`COMPONENT_FRIENDLY`], [`ACTION_FRIENDLY`];
 //! - refuse when `globalShortcutsByKey(Escape)` reports another component
 //!   (match types Equal and Shadows: bare Escape and every sequence that
-//!   contains Escape);
+//!   contains Escape), except bare Escape of a component that is not active
+//!   ([`Users`]);
 //! - `doRegister(as)`, then `setShortcutKeys(as, a(ai), u)` with
 //!   `SetPresent | NoAutoloading`: bare Escape exactly, grabbed at once;
 //! - the action name starts with `_k_session:`, so kglobalacceld never writes
@@ -41,6 +42,7 @@
 //! [`SUSPEND_LIMIT`] fails (exit 1, the others re-grab), and a suspender that
 //! died is pruned within [`WATCH_TICK`] and Escape grabbed again.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -134,6 +136,94 @@ pub fn escape_seq() -> KeySeq {
 /// Whether `seq` is exactly bare Escape (trailing zeros allowed).
 pub fn is_escape(seq: &KeySeq) -> bool {
     matches!(seq.0.split_first(), Some((&QT_KEY_ESCAPE, rest)) if rest.iter().all(|k| *k == 0))
+}
+
+/// The shortcuts of other components that use a key.
+///
+/// kglobalaccel keeps a shortcut in its list, also on disk, after its program
+/// has let go of it or has ended. Such an entry holds no key: a key goes only to
+/// shortcuts that are present, and a component without a present one is not
+/// active (kglobalacceld `Component::isActive`, `GlobalShortcut::setIsPresent`).
+/// An idle entry is left as it is. When its program comes back, KDE (6.7 and
+/// later) gives the key to the older of two equal shortcuts, so to that program,
+/// and back to ours when it lets go.
+///
+/// Not so for a sequence like `Esc, X`: KDE looks for the last key alone first,
+/// finds ours, and the sequence never completes. Those always count as live.
+#[derive(Debug, Default)]
+pub struct Users {
+    /// They can get the key now, or would lose it to us later.
+    pub live: Vec<ShortcutInfo>,
+    /// They cannot: their program is not there.
+    pub idle: Vec<ShortcutInfo>,
+}
+
+impl Users {
+    /// `equal` and `sequences` are the answers for [`MATCH_EQUAL`] and
+    /// [`MATCH_SHADOWS`]; the entries themselves do not tell, KDE sends only the
+    /// first key of a sequence. `ours` is left out. Which shortcut of an active component is present is
+    /// not told by kglobalaccel, so all of them count as live.
+    pub fn sort<E>(
+        equal: Vec<ShortcutInfo>,
+        sequences: Vec<ShortcutInfo>,
+        ours: &str,
+        is_active: impl Fn(&str) -> Result<bool, E>,
+    ) -> Result<Self, E> {
+        let mut known: BTreeMap<String, bool> = BTreeMap::new();
+        let mut out = Self::default();
+        for info in equal.into_iter().filter(|i| i.2 != ours) {
+            // `isActive` only looks at the component's current context.
+            let live = info.4 != "default"
+                || match known.get(&info.2) {
+                    Some(active) => *active,
+                    None => {
+                        let active = is_active(&info.2)?;
+                        known.insert(info.2.clone(), active);
+                        active
+                    }
+                };
+            if live { &mut out.live } else { &mut out.idle }.push(info);
+        }
+        out.live
+            .extend(sequences.into_iter().filter(|i| i.2 != ours));
+        Ok(out)
+    }
+}
+
+/// Those of `idle` whose component is active by now.
+pub fn came_back<E>(
+    idle: &[ShortcutInfo],
+    is_active: impl Fn(&str) -> Result<bool, E>,
+) -> Result<Vec<ShortcutInfo>, E> {
+    Ok(Users::sort(idle.to_vec(), Vec::new(), "", is_active)?.live)
+}
+
+/// Is a shortcut of this component present? On X11 every component counts:
+/// Plasma 6.7 looks there for the key among all entries, also those that are not
+/// present, and one of them would keep it from us.
+pub(crate) fn component_is_active(conn: &Connection, component: &str) -> Result<bool, dbus::Error> {
+    if !crate::doctor::wayland_session() {
+        return Ok(true);
+    }
+    let gone = |e: &dbus::Error| {
+        matches!(
+            e.name(),
+            Some(NO_SUCH_COMPONENT | "org.freedesktop.DBus.Error.UnknownObject")
+        )
+    };
+    let ask = || {
+        let path = call(conn, KGA_NAME, KGA_PATH, KGA_IFACE, "getComponent", |m| {
+            m.append1(component)
+        })?
+        .read1::<dbus::Path>()?
+        .into_static();
+        let reply = call(conn, KGA_NAME, &path, COMPONENT_IFACE, "isActive", |m| m)?;
+        Ok(reply.read1::<bool>()?)
+    };
+    match ask() {
+        Err(e) if gone(&e) => Ok(false),
+        other => other,
+    }
 }
 
 /// Shortcuts of other components among `infos`, as "component: action"
@@ -242,6 +332,8 @@ fn valid_bus_id(id: &str) -> bool {
 pub trait Kglobalaccel {
     /// `globalShortcutsByKey(Escape, matchType)`.
     fn shortcuts_by_key(&self, match_type: i32) -> Result<Vec<ShortcutInfo>, BoxError>;
+    /// Whether this component has a shortcut that is present.
+    fn component_is_active(&self, component: &str) -> Result<bool, BoxError>;
     /// Action names of [`COMPONENT`]; `None` when the component does not exist.
     fn component_actions(&self) -> Result<Option<Vec<String>>, BoxError>;
     /// `doRegister` of our action id.
@@ -309,6 +401,46 @@ pub fn heal_dead_suspenders<K: Kglobalaccel>(
     Ok(true)
 }
 
+/// Why Escape cannot be taken.
+fn already_used(by: &[ShortcutInfo]) -> BoxError {
+    format!(
+        "Escape is already used by a global shortcut ({}); not overriding it. \
+         Free it in System Settings > Keyboard > Shortcuts to stop Computer Use with Escape",
+        foreign_owners(by).join("; ")
+    )
+    .into()
+}
+
+/// Watches the programs that had an idle Escape entry while arming: Escape goes
+/// to one of them while it is back. Nothing is given up for that, since Escape
+/// is ours again as soon as it lets go.
+struct Rivals {
+    idle: Vec<ShortcutInfo>,
+    back: Vec<String>,
+}
+
+impl Rivals {
+    /// What to log, when it changed.
+    fn look<K: Kglobalaccel>(&mut self, kga: &K) -> Result<Option<String>, BoxError> {
+        if self.idle.is_empty() {
+            return Ok(None);
+        }
+        let now = foreign_owners(&came_back(&self.idle, |c| kga.component_is_active(c))?);
+        if now == self.back {
+            return Ok(None);
+        }
+        self.back = now;
+        Ok(Some(if self.back.is_empty() {
+            "Escape stops Computer Use again".into()
+        } else {
+            format!(
+                "Escape goes to another program for now: {}",
+                self.back.join("; ")
+            )
+        }))
+    }
+}
+
 fn lock_state(state: &Mutex<Option<Instant>>) -> std::sync::MutexGuard<'_, Option<Instant>> {
     state.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -321,6 +453,8 @@ pub struct Core<K: Kglobalaccel> {
     /// Holders currently suspended (Escape released for an injected key).
     pub suspenders: SharedBinding,
     suspended: SuspendState,
+    /// Escape entries of programs that did not use them while arming.
+    idle: Vec<ShortcutInfo>,
 }
 
 impl<K: Kglobalaccel> Core<K> {
@@ -330,6 +464,7 @@ impl<K: Kglobalaccel> Core<K> {
             binding,
             suspenders,
             suspended: Arc::default(),
+            idle: Vec::new(),
         }
     }
 
@@ -343,7 +478,7 @@ impl<K: Kglobalaccel> Core<K> {
     }
 
     /// Join the holder set; the first holder registers Escape. Refuses when
-    /// another component already uses Escape. Leaves nothing behind on `Err`.
+    /// another component uses Escape right now. Leaves nothing behind on `Err`.
     pub fn arm(&mut self) -> Result<(), BoxError> {
         let mut lock = self.binding.lock()?;
         let first = lock.is_first();
@@ -358,17 +493,15 @@ impl<K: Kglobalaccel> Core<K> {
             existing = None;
         }
 
-        let mut infos = self.kga.shortcuts_by_key(MATCH_EQUAL)?;
-        infos.extend(self.kga.shortcuts_by_key(MATCH_SHADOWS)?);
-        let foreign = foreign_owners(&infos);
-        if !foreign.is_empty() {
-            return Err(format!(
-                "Escape is already used by a global shortcut ({}); not overriding it. \
-                 Free it in System Settings > Keyboard > Shortcuts to stop Computer Use with Escape",
-                foreign.join("; ")
-            )
-            .into());
+        let equal = self.kga.shortcuts_by_key(MATCH_EQUAL)?;
+        let sequences = self.kga.shortcuts_by_key(MATCH_SHADOWS)?;
+        let users = Users::sort(equal, sequences, COMPONENT, |c| {
+            self.kga.component_is_active(c)
+        })?;
+        if !users.live.is_empty() {
+            return Err(already_used(&users.live));
         }
+        self.idle = users.idle;
 
         let healthy = existing
             .as_ref()
@@ -387,6 +520,12 @@ impl<K: Kglobalaccel> Core<K> {
             }
             return Err(e.into());
         }
+        if !self.idle.is_empty() {
+            log(&format!(
+                "Escape is also listed for {}, which does not use it now: taken",
+                foreign_owners(&self.idle).join("; ")
+            ));
+        }
         Ok(())
     }
 
@@ -401,6 +540,10 @@ impl<K: Kglobalaccel> Core<K> {
         };
         if !keys.iter().any(is_escape) {
             let _ = remove_component(&self.kga);
+            // Before Plasma 6.7 an idle entry blocks the key as well.
+            if !self.idle.is_empty() {
+                return Err(already_used(&self.idle));
+            }
             return Err(format!(
                 "kglobalaccel did not give bare Escape to the Computer Use shortcut (active keys: {keys:?}). \
                  Before Plasma 6.7 it drops a key that another shortcut already uses; \
@@ -616,6 +759,10 @@ impl Kglobalaccel for DbusKga {
             .map_err(|e| format!("kglobalaccel globalShortcutsByKey: {e}"))?)
     }
 
+    fn component_is_active(&self, component: &str) -> Result<bool, BoxError> {
+        component_is_active(&self.conn, component).map_err(|e| dbus_err("kglobalaccel isActive", e))
+    }
+
     fn component_actions(&self) -> Result<Option<Vec<String>>, BoxError> {
         let Some(path) = self.component_path()? else {
             return Ok(None);
@@ -804,6 +951,7 @@ impl Watchdog {
         kga: DbusKga,
         suspenders: SharedBinding,
         state: SuspendState,
+        mut rivals: Rivals,
         sink: AbortSink,
     ) -> Result<Self, BoxError> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -831,6 +979,10 @@ impl Watchdog {
                         Ok(true) => log("a suspended watcher died: Escape grabbed again"),
                         Ok(false) => {}
                         Err(e) => log(&format!("watchdog: {e}")),
+                    }
+                    // No answer: the listener or the next look finds out.
+                    if let Ok(Some(news)) = rivals.look(&kga) {
+                        log(&news);
                     }
                 }
             })
@@ -916,6 +1068,10 @@ impl Backend for KdeBackend {
                 },
                 core.suspenders.clone(),
                 core.suspend_state(),
+                Rivals {
+                    idle: core.idle.clone(),
+                    back: Vec::new(),
+                },
                 sink,
             )
         });
@@ -1112,6 +1268,8 @@ mod tests {
         actions: RefCell<Option<Actions>>,
         /// (key sequence, info) of other components' shortcuts.
         foreign: RefCell<Vec<(Vec<i32>, ShortcutInfo)>>,
+        /// Components without a present shortcut.
+        idle: RefCell<Vec<String>>,
         refuse_escape: bool,
     }
 
@@ -1151,6 +1309,9 @@ mod tests {
                 out.push(info(COMPONENT, COMPONENT_FRIENDLY, ACTION_FRIENDLY));
             }
             Ok(out)
+        }
+        fn component_is_active(&self, component: &str) -> Result<bool, BoxError> {
+            Ok(!self.idle.borrow().iter().any(|c| c == component))
         }
         fn component_actions(&self) -> Result<Option<Vec<String>>, BoxError> {
             Ok(self
@@ -1292,6 +1453,91 @@ mod tests {
         assert!(core.kga.actions.borrow().is_none());
         // Not a holder: a later watcher is first again.
         assert!(core.binding.lock().unwrap().is_first());
+    }
+
+    const THEIRS: &str = "com.anthropic.Claude.Dictation";
+
+    fn with_their_entry() -> Fake {
+        let fake = Fake::default();
+        let theirs = info(THEIRS, "Claude Dictation", "Cancel");
+        fake.foreign
+            .borrow_mut()
+            .push((vec![QT_KEY_ESCAPE], theirs));
+        fake.idle.borrow_mut().push(THEIRS.into());
+        fake
+    }
+
+    #[test]
+    fn an_idle_entry_does_not_keep_escape_and_is_watched() {
+        let env = Env::new();
+        let mut core = env.core(with_their_entry());
+        core.arm().unwrap();
+        assert!(core.kga.grabbed());
+        let mut rivals = Rivals {
+            idle: core.idle.clone(),
+            back: Vec::new(),
+        };
+        assert_eq!(rivals.look(&core.kga).unwrap(), None);
+        core.kga.idle.borrow_mut().clear();
+        assert_eq!(
+            rivals.look(&core.kga).unwrap().unwrap(),
+            "Escape goes to another program for now: Claude Dictation: Cancel"
+        );
+        assert_eq!(rivals.look(&core.kga).unwrap(), None, "once");
+        assert!(core.kga.grabbed(), "it is ours again afterwards");
+        core.kga.idle.borrow_mut().push(THEIRS.into());
+        assert!(rivals.look(&core.kga).unwrap().is_some());
+        core.disarm();
+        // It runs before the next watcher starts.
+        core.kga.idle.borrow_mut().clear();
+        let err = core.arm().unwrap_err().to_string();
+        assert!(err.contains("(Claude Dictation: Cancel)"), "{err}");
+        assert!(!core.kga.grabbed());
+    }
+
+    #[test]
+    fn before_plasma_6_7_an_idle_entry_is_named_as_the_reason() {
+        let env = Env::new();
+        let mut core = env.core(Fake {
+            refuse_escape: true,
+            ..with_their_entry()
+        });
+        let err = core.arm().unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "Escape is already used by a global shortcut (Claude Dictation: Cancel);"
+            ),
+            "{err}"
+        );
+        assert!(core.kga.actions.borrow().is_none());
+    }
+
+    #[test]
+    fn users_are_sorted_by_whether_their_component_is_active() {
+        let asked = RefCell::new(Vec::new());
+        let is_active = |c: &str| {
+            asked.borrow_mut().push(c.to_owned());
+            if c == "silent" {
+                return Err("no answer");
+            }
+            Ok(c == "kwin")
+        };
+        let mut other = info(THEIRS, "", "in another context");
+        other.4 = "media".into();
+        let infos = vec![
+            info(COMPONENT, "", ""),
+            info("kwin", "KWin", "x"),
+            info(THEIRS, "", "a"),
+            info(THEIRS, "", "b"),
+            other,
+        ];
+        let sequences = vec![info(COMPONENT, "", ""), info(THEIRS, "", "a sequence")];
+        let users = Users::sort(infos, sequences, COMPONENT, is_active).unwrap();
+        let who = |v: &[ShortcutInfo]| v.iter().map(|i| i.1.clone()).collect::<Vec<_>>();
+        assert_eq!(who(&users.live), ["x", "in another context", "a sequence"]);
+        assert_eq!(who(&users.idle), ["a", "b"]);
+        assert_eq!(asked.take(), ["kwin", THEIRS], "each once, never ours");
+        assert!(Users::sort(vec![info("silent", "", "")], vec![], "", is_active).is_err());
     }
 
     #[test]

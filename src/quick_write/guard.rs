@@ -2,10 +2,10 @@
 //!
 //! kglobalaccel keeps shortcuts whose program is gone. A `quick-write` that is
 //! killed while a card is up would leave Escape, Return and Tab dead in every
-//! app. The guard waits for the end of its stdin, which the kernel closes with
-//! the last breath of `quick-write`, and then removes whatever is left. Until
-//! then it reads the names of the KWin scripts that are loaded for a moment
-//! ([`Journal`]).
+//! app, and a hold key like F8 at any time. The guard waits for the end of its
+//! stdin, which the kernel closes with the last breath of `quick-write`, and then
+//! removes whatever is left. Until then it reads the names of the KWin scripts
+//! that are loaded for a moment ([`Journal`]).
 //!
 //! Both hold one lock file per app id. A new `quick-write` waits for it, so an
 //! old guard can never remove what a successor just added.
@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::swallow::{Kga, Shortcuts, component};
+use super::hold_keys;
+use super::swallow::{Kga, component};
 use super::windows::{unload_script, unload_short};
 use crate::abort_watch::connect_bounded;
 use crate::kwin_script::{Journal, left_open};
@@ -192,11 +193,15 @@ impl Drop for Guard {
 /// Remove everything that a `quick-write` of this app id can leave in KWin and
 /// kglobalaccel, the keys first.
 fn clean(args: &GuardArgs, short: &BTreeSet<String>) -> Result<()> {
-    let kga = connect_bounded().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let keys = Kga::new(kga, component(&args.app_id)).remove_all();
+    let remove = |component| -> Result<()> {
+        let kga = connect_bounded().map_err(|e| anyhow::anyhow!("{e}"))?;
+        Kga::new(kga, component).clear()
+    };
+    let keys = remove(component(&args.app_id));
+    let holds = remove(hold_keys::component(&args.app_id));
     let conn = connect_bounded().map_err(|e| anyhow::anyhow!("{e}"))?;
     let script = unload_script(&conn, &args.app_id);
-    keys.and(script).and(unload_short(&conn, short))
+    keys.and(holds).and(script).and(unload_short(&conn, short))
 }
 
 /// Keys first: without them Return and Escape are dead everywhere, and an
